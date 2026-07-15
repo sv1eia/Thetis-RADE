@@ -70,6 +70,7 @@ typedef struct {
     int   have_az_hat;
     float snr_est_db;
     int   eoo_detected;     /* set on the call that detects EOO (cleared each call) */
+    float data_symbol;      /* last received BPSK aux data symbol (soft decision, +/-1 range) */
 
     int   nin;
 } rade_rx_v2_state;
@@ -86,5 +87,9 @@ int   rade_rx_v2_process(rade_rx_v2_state *rx, float *features_out, const radc_c
 
 int   rade_rx_v2_sync(const rade_rx_v2_state *rx);
 float rade_rx_v2_snrdB(const rade_rx_v2_state *rx);
+
+/* Last received BPSK aux data symbol (soft decision), valid after
+   rade_rx_v2_process() returns > 0. */
+float rade_rx_v2_get_data_symbol(const rade_rx_v2_state *rx);
 
 #endif /* RADC_RX_V2_H */

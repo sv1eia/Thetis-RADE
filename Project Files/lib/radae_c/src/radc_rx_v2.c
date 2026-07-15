@@ -58,6 +58,7 @@ int rade_rx_v2_n_features_out(const rade_rx_v2_state *rx) {
 }
 int   rade_rx_v2_sync(const rade_rx_v2_state *rx)  { return rx->state == RADC_V2_STATE_SYNC; }
 float rade_rx_v2_snrdB(const rade_rx_v2_state *rx) { return rx->snr_est_db; }
+float rade_rx_v2_get_data_symbol(const rade_rx_v2_state *rx) { return rx->data_symbol; }
 float rade_rx_v2_freq_offset(const rade_rx_v2_state *rx) { return rx->freq_offset; }
 
 static float compute_gain(const rade_rx_v2_state *rx, const radc_cf *rx_in, int nin) {
@@ -138,6 +139,7 @@ static int update_frame_sync_and_decode(rade_rx_v2_state *rx, float *features_ou
     rade_core_decoder_v2(&rx->dec_state, &rx->dec_model, features_out, rx->z_hat_cur, /*arch=*/0);
 
     const int F = RADC_V2_FRAMES_PER_STEP, NF = RADC_V2_NUM_FEATURES_AUX;
+    rx->data_symbol = features_out[0 * NF + RADC_V2_NUM_FEATURES];   /* aux soft decision, frame 0 */
     if (rx->limit_pitch)
         for (int f = 0; f < F; f++)
             if (features_out[f * NF + 18] < -1.4f) features_out[f * NF + 18] = -1.4f;

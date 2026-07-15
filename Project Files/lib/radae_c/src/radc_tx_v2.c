@@ -17,6 +17,7 @@ int rade_tx_v2_init(rade_tx_v2_state *tx, int auxdata) {
     memset(tx, 0, sizeof(*tx));
     tx->auxdata = auxdata;
     tx->num_features = RADC_V2_NUM_FEATURES + (auxdata ? 1 : 0);
+    tx->data_symbol = -1.0f;   /* aux slot default (matches prior fixed behaviour) */
 
     radc_modem_v2_init(&tx->modem);
     if (init_radeencv2(&tx->enc_model, radeencv2_arrays) != 0) return -1;
@@ -41,7 +42,7 @@ int rade_tx_v2_process(rade_tx_v2_state *tx, RADE_COMP *tx_out, const float *fea
         const float *src = &features_in[i * NB];
         float *dst = &feats[i * tx->num_features];
         for (int j = 0; j < RADC_V2_NUM_FEATURES; j++) dst[j] = src[j];
-        if (tx->auxdata) dst[RADC_V2_NUM_FEATURES] = -1.0f;
+        if (tx->auxdata) dst[RADC_V2_NUM_FEATURES] = tx->data_symbol;
     }
     rade_core_encoder_v2(&tx->enc_state, &tx->enc_model, z, feats, /*arch=*/0);
 
@@ -51,4 +52,8 @@ int rade_tx_v2_process(rade_tx_v2_state *tx, RADE_COMP *tx_out, const float *fea
 
 int rade_tx_v2_eoo(rade_tx_v2_state *tx, RADE_COMP *tx_out) {
     return radc_mod_v2_eoo(&tx->modem, (radc_cf *)tx_out);
+}
+
+void rade_tx_v2_set_data_symbol(rade_tx_v2_state *tx, float symbol) {
+    tx->data_symbol = symbol;
 }

@@ -31,6 +31,7 @@ typedef struct {
     RADEEncV2State enc_state;
     int           auxdata;
     int           num_features;   /* 20, or 21 with auxdata */
+    float         data_symbol;    /* BPSK aux data symbol (+1.0 or -1.0), default -1.0 */
 } rade_tx_v2_state;
 
 int rade_tx_v2_init(rade_tx_v2_state *tx, int auxdata);
@@ -40,5 +41,9 @@ int rade_tx_v2_n_eoo_out(const rade_tx_v2_state *tx);       /* Neoo (960) */
 
 int rade_tx_v2_process(rade_tx_v2_state *tx, RADE_COMP *tx_out, const float *features_in);
 int rade_tx_v2_eoo(rade_tx_v2_state *tx, RADE_COMP *tx_out);
+
+/* Set the BPSK data symbol (+1.0 or -1.0) carried in the aux slot of the next
+   modem frame. Persists until changed. Default -1.0. */
+void rade_tx_v2_set_data_symbol(rade_tx_v2_state *tx, float symbol);
 
 #endif /* RADC_TX_V2_H */

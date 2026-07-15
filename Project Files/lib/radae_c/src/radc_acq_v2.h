@@ -9,7 +9,7 @@
 
   This module is the pure per-symbol acquisition front-end; the idle/sync state
   machine that consumes delta_hat_g / sig_det / freq_offset is added in the
-  receiver (Phase 7).
+  receiver.
 
 \*---------------------------------------------------------------------------*/
 

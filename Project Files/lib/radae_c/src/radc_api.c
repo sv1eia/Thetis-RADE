@@ -24,7 +24,8 @@
   BSD-2-Clause (see LICENSE).
 */
 
-#define VERSION 2   /* Python-free API */
+#define VERSION 2         /* Python-free API (major: breaking changes) */
+#define VERSION_MINOR 1   /* minor: non-breaking additions (data-symbol API, float SNR) */
 
 #include <assert.h>
 #include <stdlib.h>
@@ -42,6 +43,7 @@ static inline rade_rx_v2_state *v2rx(struct rade *r) { return (rade_rx_v2_state 
 void rade_initialize(void) {}
 void rade_finalize(void) {}
 int  rade_version(void)  { return VERSION; }
+int  rade_version_minor(void) { return VERSION_MINOR; }
 int  rade_protocol(struct rade *r) { return r ? r->protocol : 0; }
 
 struct rade *rade_open(char model_file[], int flags) {
@@ -175,10 +177,18 @@ int rade_sync(struct rade *r) {
 float rade_freq_offset(struct rade *r) {
     return (r->protocol == 2) ? rade_rx_v2_freq_offset(v2rx(r)) : rade_rx_freq_offset(v1rx(r));
 }
-int rade_snrdB_3k_est(struct rade *r) {
-    return (r->protocol == 2) ? (int)rade_rx_v2_snrdB(v2rx(r)) : (int)rade_rx_snrdB_3k_est(v1rx(r));
+float rade_snrdB_3k_est(struct rade *r) {
+    return (r->protocol == 2) ? rade_rx_v2_snrdB(v2rx(r)) : rade_rx_snrdB_3k_est(v1rx(r));
 }
 void rade_set_disable_unsync(struct rade *r, float seconds) {
     if (r->protocol == 2) { (void)seconds; return; }   /* V2 receiver has no unsync timer */
     v1rx(r)->disable_unsync = seconds;
+}
+
+/* ---- V2 BPSK auxiliary data-symbol channel ---- */
+void rade_tx_set_data_symbol(struct rade *r, float symbol) {
+    if (r->protocol == 2) rade_tx_v2_set_data_symbol(v2tx(r), symbol);   /* no-op on V1 */
+}
+float rade_rx_get_data_symbol(struct rade *r) {
+    return (r->protocol == 2) ? rade_rx_v2_get_data_symbol(v2rx(r)) : 0.0f;
 }

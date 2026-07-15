@@ -105,6 +105,9 @@ RADE_EXPORT void rade_close(struct rade *r);
 // Allows API users to determine if the API has changed
 RADE_EXPORT int rade_version(void);
 
+// Returns the minor API version - incremented on non-breaking additions
+RADE_EXPORT int rade_version_minor(void);
+
 // Returns the RADE protocol this handle was opened with: 1 = V1, 2 = V2.
 // (Distinct from rade_version(), which is the C API version.)
 RADE_EXPORT int rade_protocol(struct rade *r);
@@ -162,10 +165,18 @@ RADE_EXPORT int rade_sync(struct rade *r);
 RADE_EXPORT float rade_freq_offset(struct rade *r);
 
 // returns the current SNR estimate (in dB) of the Rx signal ( when rade_sync()!=0 )
-RADE_EXPORT int rade_snrdB_3k_est(struct rade *r);
+RADE_EXPORT float rade_snrdB_3k_est(struct rade *r);
 
 // test mode: disable unsync after this many seconds (0 = disabled)
 RADE_EXPORT void rade_set_disable_unsync(struct rade *r, float seconds);
+
+// V2 only (aux text channel): set BPSK data symbol to transmit in the next modem
+// frame (+1.0 or -1.0).  No-op on V1.
+RADE_EXPORT void rade_tx_set_data_symbol(struct rade *r, float symbol);
+
+// V2 only (aux text channel): last received BPSK data symbol (soft decision,
+// valid after rade_rx() returns > 0).  Returns 0.0 on V1.
+RADE_EXPORT float rade_rx_get_data_symbol(struct rade *r);
 
 #ifdef __cplusplus
 }
