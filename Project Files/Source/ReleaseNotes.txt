@@ -1,4 +1,4 @@
-## Next release - Change Log (RADE V2 as in FreeDV 3.0)
+## v2.10.3.22 - Change Log (RADE V2 as in FreeDV 3.0)
 - [add] RADE V2 callsign, in the format used by FreeDV 3.0: streamed during the over with error correction, up to 32 characters
         including prefix and suffix. RADE V1 still sends the callsign at the end of the over.
 - [chg] RADE V2 uses the upper sideband (DIGU) on all bands, the convention introduced with FreeDV 3.0. RADE V1 is unchanged: DIGL below
@@ -6,7 +6,7 @@
         Note that the V2 calling frequencies below 10 MHz are 3 kHz lower than the V1 ones, e.g. 7.174 instead of 7.177 MHz.
 - [chg] The RADE version selectors start at V2 on a new installation. A saved choice is kept.
 - [add] RADE V2 tuning indicator: the Sync line of the RADE overlay shows "Tune UP" or "Tune DOWN" when a V2 signal is more than about
-        31 Hz off frequency. The receiver no longer locks on such a signal and plays garbled audio.
+        31 Hz off frequency. Before, the receiver could lock on such a signal and play garbled audio.
 - [chg] RADE V2 receiver: tracks the sample clock difference between the stations, survives invalid input samples, smoother AGC, less CPU.
 - [chg] RADE V2 transmitter: 300-2700 Hz band-pass filter on the modem signal. The transmit level is about 0.8 dB higher, so that V2
         reaches the same peak power as V1. The RADE V1 level is unchanged. Check your PA and antenna ratings for long overs.
