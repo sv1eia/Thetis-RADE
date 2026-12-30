@@ -12,8 +12,8 @@
 
   EOO detector (port of RADEv2Receiver._detect_eoo): channel time-domain sparsity.
   Estimate H = FFT(rx_sym)/FFT(pend) on active bins, h = IFFT(H), and return the
-  ratio of cyclic-prefix-region tap energy to total tap energy. The M-point FFTs
-  are evaluated in double precision to match numpy's float64 np.fft.
+  ratio of cyclic-prefix-region tap energy to total tap energy. Only the Nc active
+  carriers are non-zero, so the transforms use the precomputed Wfwd/Winv tables.
 
 \*---------------------------------------------------------------------------*/
 

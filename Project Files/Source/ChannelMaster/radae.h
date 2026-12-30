@@ -88,8 +88,25 @@ PORT void  RadaeNotifyBeginOver(void);
 PORT int   GetRadaeEooFlushed(void);
 PORT void  SetRadaeTxSilenceHold(int on);
 
-/* TX-side outgoing EOO callsign (single -- one operator identity). */
+/* TX-side outgoing callsign (single -- one operator identity).  V1 sends it in the
+ * EOO frame (first 8 characters), V2 streams it during the over (up to 32). */
 PORT void  SetRadaeEooCallsign(const char* callsign);
+
+/* V2 auxiliary BPSK data-symbol channel.  SetRadaeTxDataSymbol sets the raw
+ * manual TX symbol (used only when no callsign is being sent; the V2 callsign
+ * codec drives it otherwise).  GetRadaeRxDataSymbol returns the last decoded
+ * soft symbol on the given RX.  On V1 the setter is a no-op and the getter 0. */
+PORT void  SetRadaeTxDataSymbol(float symbol);
+PORT float GetRadaeRxDataSymbol(int rx);
+
+/* V2 tuning indicator per RX: +1 the received signal is too high in audio
+ * frequency, -1 too low, 0 no indication.  Non-zero only while the V2 receiver is
+ * refusing to sync because the signal is more than ~31 Hz off (up to ~94 Hz). */
+PORT int   GetRadaeMistune(int rx);
+
+/* Feature log for the loss test: encoder input and RX1 decoder output are written
+ * to rade_features_tx.f32 / rade_features_rx.f32 in the folder.  NULL or "" stops. */
+PORT void  SetRadaeFeatureLog(const wchar_t* folder);
 
 /* Per-RX loopback toggle.  When ON, the TX-side encoder output is
  * routed into THIS RX's decoder input via a dedicated bridge ring;

@@ -1,3 +1,22 @@
+## Next release - Change Log (RADE V2 as in FreeDV 3.0)
+- [add] RADE V2 callsign, in the format used by FreeDV 3.0: streamed during the over with error correction, up to 32 characters
+        including prefix and suffix. RADE V1 still sends the callsign at the end of the over.
+- [chg] RADE V2 uses the upper sideband (DIGU) on all bands, the convention introduced with FreeDV 3.0. RADE V1 is unchanged: DIGL below
+        10 MHz except 60 m. The mode is set when RADE is enabled and when the version is changed; the dial is not moved.
+        Note that the V2 calling frequencies below 10 MHz are 3 kHz lower than the V1 ones, e.g. 7.174 instead of 7.177 MHz.
+- [chg] The RADE version selectors start at V2 on a new installation. A saved choice is kept.
+- [add] RADE V2 tuning indicator: the Sync line of the RADE overlay shows "Tune UP" or "Tune DOWN" when a V2 signal is more than about
+        31 Hz off frequency. The receiver no longer locks on such a signal and plays garbled audio.
+- [chg] RADE V2 receiver: tracks the sample clock difference between the stations, survives invalid input samples, smoother AGC, less CPU.
+- [chg] RADE V2 transmitter: 300-2700 Hz band-pass filter on the modem signal. The transmit level is about 0.8 dB higher, so that V2
+        reaches the same peak power as V1. The RADE V1 level is unchanged. Check your PA and antenna ratings for long overs.
+- [add] FreeDV Reporter: sends the sideband in use and shows that of other stations (SB column); QSY requests include it.
+- [add] FreeDV Reporter: double-click on a station also selects its RADE version (V1/V2) and sideband. Ignored while transmitting.
+- [chg] FreeDV Reporter: secure connection (TLS) by default, with a checkbox next to the locator to turn it off.
+- [chg] FreeDV Reporter: if the server refuses the callsign, the reason is shown and the station list stays available. A callsign that is
+        not valid is shown in red and not sent; received text is only reported if all of it is a callsign.
+- [fix] 30 m: double-clicking a Reporter station, or a voice over on VFO B, selected DIGL. It is DIGU for both RADE versions.
+
 ## v2.10.3.16 - Change Log (community FreeDV RADEV1 build, structural)
 - [chg] Replaced the vendored `radae_nopy` with the in-repo pure-C `radae_c` library under `Project Files/lib/radae_c/`;
         `rade.lib` now builds from `lib/radae_c/msvc/radae_c.vcxproj`. radae_c is a fresh RADE V1 port made with

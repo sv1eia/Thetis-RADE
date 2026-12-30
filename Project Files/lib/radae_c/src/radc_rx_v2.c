@@ -13,8 +13,22 @@
 #include "radc_rx_v2.h"
 #include <math.h>
 #include <string.h>
+#include <stdint.h>
 
 #define FS_F  ((float)RADC_V2_FS)
+
+/* The non-finite guard relies on NaN/Inf semantics; fast-math builds may assume
+   they never occur. */
+#if defined(__FAST_MATH__) || defined(_M_FP_FAST)
+#error "radae_c must not be built with fast math (-ffast-math, -Ofast, /fp:fast)"
+#endif
+
+/* NaN or Inf: exponent bits all ones. A bit test, so it cannot be optimised away. */
+static int is_nonfinite(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    return (u & 0x7f800000u) == 0x7f800000u;
+}
 
 int rade_rx_v2_init(rade_rx_v2_state *rx, int agc, int bpf_en) {
     memset(rx, 0, sizeof(*rx));
@@ -39,11 +53,21 @@ int rade_rx_v2_init(rade_rx_v2_state *rx, int agc, int bpf_en) {
     rx->mute = 0;
     rx->limit_pitch = 1;
     rx->reset_output_on_resync = 0;
-    rx->timing_adj_enable = 0;     /* enable for long-run / clock-drift operation */
+    rx->timing_adj_enable = 1;     /* keeps the timing estimate centred under clock drift */
+    rx->timing_pi = 1;
+    rx->wrong_k_en = 1;
     rx->verbose = 0;
     rx->time_offset = RADC_V2_TIME_OFFSET;
     rx->correct_time_offset = RADC_V2_CORRECT_TIME_OFFSET;
     rx->agc_target = (float)pow(10.0, RADC_V2_AGC_TARGET_DB / 20.0);
+    rx->agc_power = rx->agc_target * rx->agc_target;
+    rx->gain = 1.0f;
+
+    float w_mean = 0.0f;
+    for (int c = 0; c < rx->modem.nc; c++) w_mean += rx->modem.w[c];
+    w_mean /= (float)rx->modem.nc;
+    rx->fc = w_mean * FS_F / (2.0f * (float)M_PI);
+    rx->dir_last = -1000000;       /* no veto yet */
 
     rx->state = RADC_V2_STATE_IDLE;
     rx->rx_phase = radc_cone();
@@ -60,16 +84,92 @@ int   rade_rx_v2_sync(const rade_rx_v2_state *rx)  { return rx->state == RADC_V2
 float rade_rx_v2_snrdB(const rade_rx_v2_state *rx) { return rx->snr_est_db; }
 float rade_rx_v2_get_data_symbol(const rade_rx_v2_state *rx) { return rx->data_symbol; }
 float rade_rx_v2_freq_offset(const rade_rx_v2_state *rx) { return rx->freq_offset; }
+int   rade_rx_v2_mistune(const rade_rx_v2_state *rx) { return rx->mistune; }
+float rade_rx_v2_clock_offset_ppm(const rade_rx_v2_state *rx) {
+    return rx->timing_pi ? rx->delta_rate * 1E6f / (float)RADC_V2_SYM_LEN : 0.0f;
+}
 
-static float compute_gain(const rade_rx_v2_state *rx, const radc_cf *rx_in, int nin) {
+/* Gain that brings the input RMS to agc_target, clipped to +/-20 dB. The power
+   estimate is a per-sample IIR average kept across blocks, so the gain does not
+   follow the envelope of individual symbols. */
+static float compute_gain(rade_rx_v2_state *rx, const radc_cf *rx_in, int nin) {
     if (!rx->agc) return 1.0f;
-    float ms = 0.0f;
-    for (int i = 0; i < nin; i++) ms += radc_cabs2(rx_in[i]);
-    ms /= (float)nin;
-    float g = rx->agc_target / (sqrtf(ms) + 1e-6f);
+    float p = rx->agc_power;
+    for (int i = 0; i < nin; i++)
+        p = RADC_V2_AGC_ALPHA * p + (1.0f - RADC_V2_AGC_ALPHA) * radc_cabs2(rx_in[i]);
+    rx->agc_power = p;
+    float g = rx->agc_target / (sqrtf(p) + 1e-6f);
     if (g < 0.1f) g = 0.1f;
     if (g > 10.0f) g = 10.0f;
     return g;
+}
+
+/* sum_n a[n] conj(b[n]), rotated by exp(j theta); double precision accumulation. */
+static void corr_rot(const radc_cf *a, const radc_cf *b, int n, double theta,
+                     double *re, double *im) {
+    double cr = 0.0, ci = 0.0;
+    for (int k = 0; k < n; k++) {
+        cr += (double)a[k].real * b[k].real + (double)a[k].imag * b[k].imag;
+        ci += (double)a[k].imag * b[k].real - (double)a[k].real * b[k].imag;
+    }
+    double c = cos(theta), s = sin(theta);
+    *re = cr * c - ci * s;
+    *im = cr * s + ci * c;
+}
+
+/* Wrong-carrier detector and mistune direction (port of _update_wrong_k()).
+
+   rho is the normalised autocorrelation of the received signal at a lag of one
+   frame, 2(Ncp+M) samples, over the last WK_N symbols. The encoder output is
+   smooth from frame to frame, so rho > 0 when the carriers are aligned. A
+   frequency error of k carriers rotates each carrier by 5 pi k per frame, so rho
+   changes sign for k = +/-1 (k = +/-2 is not detected).
+
+   Direction: at lags 2(Ncp+M) +/- d each carrier adds a phase proportional to its
+   frequency, so angle(R(+d) R(-d)*)/(2d) shows where the correlated energy sits.
+   Accumulated only while acquisition is being vetoed. */
+static void update_wrong_k(rade_rx_v2_state *rx) {
+    const int L = rx->acq.sym_len, N = RADC_V2_WK_N, D = RADC_V2_DIR_D;
+    const int lag = 2 * L, n0 = RADC_V2_WK_BUF_SIZE - N * L;
+    const double Fs = (double)RADC_V2_FS, twopi = 2.0 * M_PI;
+    const radc_cf *y = rx->wk_buf;
+
+    float f = rx->freq_offset;
+    if (rx->state == RADC_V2_STATE_IDLE)
+        f = -radc_carg(rx->acq.Ry_smooth[rx->delta_hat_g]) * FS_F
+            / (2.0f * (float)M_PI * (float)rx->modem.m);
+
+    const radc_cf *a = &y[n0], *b = &y[n0 - lag];
+    double c_re, c_im, pa = 0.0, pb = 0.0;
+    corr_rot(a, b, N * L, -twopi * f * lag / Fs, &c_re, &c_im);
+    for (int k = 0; k < N * L; k++) {
+        pa += (double)a[k].real * a[k].real + (double)a[k].imag * a[k].imag;
+        pb += (double)b[k].real * b[k].real + (double)b[k].imag * b[k].imag;
+    }
+    rx->rho = (float)(c_re / (0.5 * (pa + pb) + 1e-12));
+    rx->wrong_k = rx->rho < RADC_V2_WK_T;
+
+    if (!rx->wrong_k_en || rx->state != RADC_V2_STATE_IDLE ||
+        rx->s - rx->dir_last > RADC_V2_DIR_TIMEOUT) {
+        rx->dir_Q = radc_czero();
+        rx->dir_n = 0;
+        rx->mistune = 0;
+        return;
+    }
+    double R_re[2], R_im[2];
+    for (int j = 0; j < 2; j++) {
+        int d = j ? -D : D;
+        double theta = -twopi * ((double)f * (lag + d) + (double)rx->fc * d) / Fs;
+        corr_rot(a, &y[n0 - lag - d], N * L, theta, &R_re[j], &R_im[j]);
+    }
+    rx->dir_Q.real += (float)(R_re[0] * R_re[1] + R_im[0] * R_im[1]);
+    rx->dir_Q.imag += (float)(R_im[0] * R_re[1] - R_re[0] * R_im[1]);
+    rx->dir_n++;
+    rx->dir_slope = radc_carg(rx->dir_Q) * 180.0f / (float)M_PI / (2.0f * (float)D)
+                    - RADC_V2_DIR_BIAS;
+    rx->mistune = 0;
+    if (rx->dir_n >= RADC_V2_DIR_NMIN && fabsf(rx->dir_slope) > RADC_V2_DIR_T)
+        rx->mistune = (rx->dir_slope > 0.0f) ? 1 : -1;
 }
 
 static int process_idle(rade_rx_v2_state *rx, int sig_det, int sine_det) {
@@ -77,9 +177,20 @@ static int process_idle(rade_rx_v2_state *rx, int sig_det, int sine_det) {
     if (sig_det && !sine_det) rx->count++;
     else rx->count = 0;
 
+    /* Carriers off by one: do not sync. Ry_smooth is cleared (as for EOO) so it has
+       to build up again before the next attempt. */
+    if (rx->count == 5 && rx->wrong_k_en && rx->wrong_k) {
+        rx->count = 0;
+        rx->n_veto++;
+        rx->dir_last = rx->s;
+        memset(rx->acq.Ry_smooth, 0, sizeof(rx->acq.Ry_smooth));
+    }
+
     if (rx->count == 5) {
         float dphi = radc_carg(rx->acq.Ry_smooth[rx->delta_hat_g]);
         rx->delta_hat   = (float)rx->delta_hat_g;
+        rx->delta_rate  = 0.0f;
+        rx->rho_sync    = rx->rho;
         rx->freq_offset = -dphi * FS_F / (2.0f * (float)M_PI * (float)M);
         rx->count = 0; rx->count1 = 0;
         rx->frame_sync_even = 0.0f; rx->frame_sync_odd = 0.0f;
@@ -177,7 +288,21 @@ static int process_sync(rade_rx_v2_state *rx, float *features_out, int sig_det, 
 
     float dphi = radc_carg(rx->acq.Ry_smooth[rx->delta_hat_g]);
     rx->freq_offset_g = -dphi * FS_F / (2.0f * (float)M_PI * (float)M);
-    rx->delta_hat   = RADC_V2_TRACK_BETA * rx->delta_hat   + (1.0f - RADC_V2_TRACK_BETA) * (float)rx->delta_hat_g;
+    if (rx->timing_pi) {
+        /* Proportional + integral loop: delta_rate learns the sample clock drift, so
+           a steady drift leaves no lag. The integrator is frozen while no signal is
+           detected so it does not wander on noise during fades. */
+        float err = (float)rx->delta_hat_g - rx->delta_hat;
+        if (sig_det) {
+            const float rate_max = RADC_V2_TIMING_RATE_MAX_PPM * 1E-6f * (float)RADC_V2_SYM_LEN;
+            rx->delta_rate += RADC_V2_TIMING_KI * err;
+            if (rx->delta_rate >  rate_max) rx->delta_rate =  rate_max;
+            if (rx->delta_rate < -rate_max) rx->delta_rate = -rate_max;
+        }
+        rx->delta_hat += rx->delta_rate + RADC_V2_TIMING_KP * err;
+    } else {
+        rx->delta_hat = RADC_V2_TRACK_BETA * rx->delta_hat + (1.0f - RADC_V2_TRACK_BETA) * (float)rx->delta_hat_g;
+    }
     rx->freq_offset = RADC_V2_TRACK_BETA * rx->freq_offset + (1.0f - RADC_V2_TRACK_BETA) * rx->freq_offset_g;
 
     if (!sig_det || sine_det) rx->count++;
@@ -189,6 +314,20 @@ static int process_sync(rade_rx_v2_state *rx, float *features_out, int sig_det, 
     if (sig_det && (rx->new_sig_delta_hat || rx->new_sig_f_hat)) rx->count1++;
     else rx->count1 = 0;
     if (rx->count1 == 5) { next = RADC_V2_STATE_IDLE; rx->count = 0; rx->count1 = 0; }
+
+    /* A wrong-carrier sync that got past the idle veto (e.g. an interfering tone
+       corrupted the frequency estimate) shows as a sustained negative rho. */
+    if (rx->wrong_k_en) {
+        rx->rho_sync = RADC_V2_WK_SYNC_ALPHA * rx->rho_sync + (1.0f - RADC_V2_WK_SYNC_ALPHA) * rx->rho;
+        if (rx->rho_sync < RADC_V2_WK_SYNC_T) {
+            next = RADC_V2_STATE_IDLE;
+            rx->count = 0; rx->count1 = 0;
+            rx->n_wk_drop++;
+            rx->rho_sync = 0.0f;
+            rx->dir_last = rx->s;
+            memset(rx->acq.Ry_smooth, 0, sizeof(rx->acq.Ry_smooth));
+        }
+    }
 
     extract_symbol(rx);
 
@@ -215,13 +354,30 @@ int rade_rx_v2_process(rade_rx_v2_state *rx, float *features_out, const radc_cf 
        acquisition then see the filtered samples. */
     const radc_cf *in_s = rx_in;
     radc_cf filt[2 * RADC_V2_SYM_LEN];   /* >= max nin (sym_len + sym_len/4) */
+    radc_cf quiet[2 * RADC_V2_SYM_LEN];
+
+    /* One NaN/Inf sample would stay in the BPF and AGC states and stop the receiver
+       for good. Test the block energy (this also catches overflow from absurdly
+       large samples) and replace a bad block with silence: a short dropout. */
+    float energy = 0.0f;
+    for (int i = 0; i < nin_used; i++) energy += radc_cabs2(rx_in[i]);
+    if (is_nonfinite(energy)) {
+        memset(quiet, 0, sizeof(radc_cf) * (size_t)nin_used);
+        rx_in = in_s = quiet;
+        rx->n_nonfinite++;
+    }
+
     if (rx->bpf_en) {
         radc_bpf_process(&rx->bpf, filt, rx_in, nin_used);
         in_s = filt;
     }
 
     float gain = compute_gain(rx, in_s, nin_used);
+    rx->gain = gain;
     radc_acq_v2_slide(&rx->acq, in_s, nin_used, gain);
+    memmove(rx->wk_buf, &rx->wk_buf[nin_used], sizeof(radc_cf) * (size_t)(RADC_V2_WK_BUF_SIZE - nin_used));
+    for (int i = 0; i < nin_used; i++)
+        rx->wk_buf[RADC_V2_WK_BUF_SIZE - nin_used + i] = radc_cscale(in_s[i], gain);
     rx->nin = rx->acq.sym_len;
 
     radc_acq_v2_autocorr(&rx->acq);
@@ -229,6 +385,7 @@ int rade_rx_v2_process(rade_rx_v2_state *rx, float *features_out, const radc_cf 
     radc_acq_v2_detect(&rx->acq, &sig_det, &sine_det);
     rx->delta_hat_g = rx->acq.delta_hat_g;
     rx->snr_est_db  = rx->acq.snr_est_db;
+    update_wrong_k(rx);
 
     int nframes = 0;
     if (rx->state == RADC_V2_STATE_IDLE) {
@@ -236,6 +393,7 @@ int rade_rx_v2_process(rade_rx_v2_state *rx, float *features_out, const radc_cf 
     } else {
         nframes = process_sync(rx, features_out, sig_det, sine_det);
         rx->nin = adjust_timing(rx, rx->nin);
+        if (rx->state == RADC_V2_STATE_IDLE) rx->nin = rx->acq.sym_len;
     }
 
     if (rx->timing_adj_enable && rx->s > 0) rx->timing_adj = 1;

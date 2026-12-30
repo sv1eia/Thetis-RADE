@@ -40,6 +40,7 @@ namespace Thetis.FreeDVReporter
         public string Version = "";
         public bool   RxOnly;
         public ulong  FrequencyHz;
+        public string Sideband = "";      /* "USB", "LSB" or "" if not reported */
         public string Mode = "";
         public bool   Transmitting;
         public string Message = "";
@@ -71,7 +72,7 @@ namespace Thetis.FreeDVReporter
         public const int PROTOCOL_VERSION = 2;
 
         public string Hostname { get; set; } = "qso.freedv.org";
-        public bool   UseTls   { get; set; } = false;
+        public bool   UseTls   { get; set; } = true;
         // Dual-RX: when true, drop inbound rx_report station updates so a
         // second concurrent connection (used for RX2 outbound reporting)
         // does not duplicate the global station list maintained by the
@@ -82,8 +83,29 @@ namespace Thetis.FreeDVReporter
         public string Callsign   { get; set; } = "";
         public string GridSquare { get; set; } = "";
         public string ClientName { get; set; } = "Thetis";   /* sent as "version" field */
-        public bool   RxOnly     { get; set; } = false;
-        public string Os         { get; set; } = "Windows";
+        public Func<bool> RxOnlySource { get; set; }         /* read at every connect */
+        public string Os         { get; set; } = "windows";
+
+        /* The server refused to let us report (it does not accept the
+         * callsign).  From then on we connect as a viewer, until the next
+         * explicit Start(). */
+        private volatile bool _refused;
+        private string _refusalReason = "";
+        public event EventHandler<string> ReportingRefused;
+
+        /* Set once the server has sent connection_successful: nothing of ours
+         * goes out before that. */
+        private volatile bool _joined;
+
+        /* Role for the next / current connection.  Reporting needs a callsign
+         * the server accepts and a locator. */
+        private string EffectiveRole()
+        {
+            if (_refused || string.IsNullOrEmpty(GridSquare) || !RadeConventions.IsCallsign(Callsign))
+                return "view";
+            return Role;
+        }
+        public bool IsViewOnly { get { return string.Equals(EffectiveRole(), "view", StringComparison.Ordinal); } }
 
         public ConcurrentDictionary<string, StationInfo> Stations { get; } =
             new ConcurrentDictionary<string, StationInfo>(StringComparer.Ordinal);
@@ -109,6 +131,7 @@ namespace Thetis.FreeDVReporter
         /* Last-known outbound state.  Re-emitted after every reconnect so
          * the server's view of us is consistent. */
         private ulong  _lastFreqHz;
+        private string _lastSideband = "";
         private string _lastMode = "";
         private bool   _lastTransmitting;
         private string _lastMessage = "";
@@ -120,6 +143,8 @@ namespace Thetis.FreeDVReporter
         public void Start()
         {
             if (_runTask != null && !_runTask.IsCompleted) { Log("Start() ignored -- already running"); return; }
+            _refused = false;
+            _joined = false;
             Log("Start() host=" + Hostname + " role=" + Role + " call='" + Callsign + "' grid='" + GridSquare + "'");
             _cts = new CancellationTokenSource();
             _runTask = Task.Run(() => RunLoop(_cts.Token));
@@ -143,11 +168,16 @@ namespace Thetis.FreeDVReporter
 
         public void Dispose() { Stop(); _cts?.Dispose(); _ws?.Dispose(); _sendLock?.Dispose(); }
 
-        public void EmitFreqChange(ulong hz)
+        /* sideband: "USB", "LSB", or "" when the mode has none. */
+        public void EmitFreqChange(ulong hz, string sideband)
         {
-            _lastFreqHz = hz; _haveFreq = true;
-            var p = new JObject { ["freq"] = hz };
-            FireAndForget("freq_change", p);
+            _lastFreqHz = hz; _lastSideband = sideband ?? ""; _haveFreq = true;
+            FireAndForget("freq_change", FreqPayload());
+        }
+
+        private JObject FreqPayload()
+        {
+            return new JObject { ["freq"] = _lastFreqHz, ["sideband"] = _lastSideband };
         }
 
         public void EmitTxReport(string mode, bool transmitting)
@@ -199,7 +229,8 @@ namespace Thetis.FreeDVReporter
          * it to move to our own current TX frequency.  Payload schema
          * matches the qso.freedv.org server contract and freedv-gui's
          * implementation: dest_sid (target session id), message (free
-         * text, currently always empty), frequency (Hz, uint64). */
+         * text, currently always empty), frequency (Hz, uint64), sideband
+         * (the one we last reported). */
         public void EmitQsyRequest(string destSid, ulong frequencyHz, string message)
         {
             if (string.IsNullOrEmpty(destSid))
@@ -211,7 +242,7 @@ namespace Thetis.FreeDVReporter
              * us WHY the packet didn't go out (role / socket state).  These
              * are the same conditions FireAndForget inspects at the start of
              * the actual send -- duplicated here only for the log message. */
-            string role = Role ?? "";
+            string role = EffectiveRole() ?? "";
             bool   isView    = string.Equals(role, "view", StringComparison.Ordinal);
             bool   wsOpen    = (_ws != null && _ws.State == WebSocketState.Open);
             string sidShort  = destSid.Length > 8 ? destSid.Substring(0, 8) + ".." : destSid;
@@ -237,6 +268,7 @@ namespace Thetis.FreeDVReporter
                 ["dest_sid"]  = destSid,
                 ["message"]   = message ?? "",
                 ["frequency"] = frequencyHz,
+                ["sideband"]  = _lastSideband,
             };
             Common.LogReporter("QSY send: dest_sid=" + sidShort
                 + " freq=" + freqMHz.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) + " MHz"
@@ -251,6 +283,7 @@ namespace Thetis.FreeDVReporter
         {
             public string Callsign { get; set; }
             public ulong  FrequencyHz { get; set; }
+            public string Sideband { get; set; }    /* "USB", "LSB" or "" */
             public string Message { get; set; }
         }
         public event EventHandler<QsyRequestEventArgs> QsyRequestReceived;
@@ -263,9 +296,9 @@ namespace Thetis.FreeDVReporter
                  * read-only.  We still let Emit* methods update their
                  * cached state (_lastFreqHz / _lastMessage / etc.) so a
                  * later role flip to "report" can re-publish the
-                 * accumulated state via ConnectAndPumpAsync step 4 -- we
-                 * just suppress the wire send here. */
-                if (string.Equals(Role, "view", StringComparison.Ordinal)) return;
+                 * accumulated state once joined (PublishState) -- we just
+                 * suppress the wire send here. */
+                if (IsViewOnly || !_joined) return;
                 if (_ws == null || _ws.State != WebSocketState.Open) return;
                 var arr = new JArray { evtName };
                 if (payload != null) arr.Add(payload);
@@ -308,6 +341,7 @@ namespace Thetis.FreeDVReporter
         private async Task ConnectAndPumpAsync(CancellationToken ct)
         {
             SetState("Connecting");
+            _joined = false;
             _ws = new ClientWebSocket();
             /* NOTE: do NOT call _ws.Options.SetRequestHeader("User-Agent", ...).
              * .NET Framework's HttpWebRequest treats User-Agent as a
@@ -341,17 +375,17 @@ namespace Thetis.FreeDVReporter
 
             /* 2) Socket.IO connect with auth payload.  Format: "40{json}". */
             var auth = new JObject { ["protocol_version"] = PROTOCOL_VERSION };
-            string roleEffective = Role;
-            if (string.IsNullOrEmpty(Callsign) || string.IsNullOrEmpty(GridSquare))
-                roleEffective = "view";
+            string roleEffective = EffectiveRole();
+            bool rxOnly = false;
+            try { if (RxOnlySource != null) rxOnly = RxOnlySource(); } catch { }
             auth["role"] = roleEffective;
             if (roleEffective != "view")
             {
                 auth["callsign"]    = Callsign ?? "";
                 auth["grid_square"] = GridSquare ?? "";
                 auth["version"]     = ClientName ?? "Thetis";
-                auth["rx_only"]     = RxOnly;
-                auth["os"]          = Os ?? "Windows";
+                auth["rx_only"]     = rxOnly;
+                auth["os"]          = Os ?? "windows";
             }
             string authStr = "40" + auth.ToString(Formatting.None);
             Log("sending CONNECT: " + authStr);
@@ -362,7 +396,7 @@ namespace Thetis.FreeDVReporter
                 + " call=" + (string.IsNullOrEmpty(Callsign) ? "<empty>" : Callsign)
                 + " grid=" + (string.IsNullOrEmpty(GridSquare) ? "<empty>" : GridSquare)
                 + " client=" + (ClientName ?? "Thetis")
-                + " rx_only=" + RxOnly);
+                + " rx_only=" + rxOnly);
 
             await SendRawAsync(authStr, ct).ConfigureAwait(false);
 
@@ -383,6 +417,7 @@ namespace Thetis.FreeDVReporter
                     // [Reporter logging] Server rejected our connect — log fail reason.
                     Common.LogReporter("Connection FAILED: server rejected connect: "
                         + pkt.Substring(2));
+                    OnRefused(pkt, roleEffective);
                     throw new Exception("server rejected connect: " + pkt.Substring(2));
                 }
                 if (pkt.StartsWith("40")) { ack = pkt; break; }
@@ -407,20 +442,13 @@ namespace Thetis.FreeDVReporter
             }
             catch (Exception ex) { Log("ack parse: " + ex.Message); }
 
-            SetState("Connected (" + roleEffective + ")");
+            SetState("Connected (" + roleEffective + ")" +
+                     (_refused ? " - reporting refused by the server: " + _refusalReason : ""));
             Stations.Clear();
             StationsChanged?.Invoke(this, EventArgs.Empty);
 
-            /* 4) Re-publish our last-known outbound state so the server's
-             *    view stays consistent across drops. */
-            if (roleEffective == "report")
-            {
-                if (_haveFreq)    FireAndForget("freq_change",   new JObject { ["freq"] = _lastFreqHz });
-                if (_haveTxState) FireAndForget("tx_report",     new JObject { ["mode"] = _lastMode, ["transmitting"] = _lastTransmitting });
-                if (_haveMessage) FireAndForget("message_update", new JObject { ["message"] = _lastMessage });
-            }
-
-            /* 5) Receive loop.  Engine.IO pings (server-driven, packet "2")
+            /* 4) Receive loop.  Our own state is published when the server
+             *    confirms the join (connection_successful, see HandleEvent).  Engine.IO pings (server-driven, packet "2")
              *    are answered with pong ("3"). */
             while (_ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
             {
@@ -431,11 +459,40 @@ namespace Thetis.FreeDVReporter
                     await SendRawAsync("3", ct).ConfigureAwait(false);
                     continue;
                 }
-                HandlePacket(pkt);
+                HandlePacket(pkt, roleEffective);
             }
         }
 
-        private void HandlePacket(string packet)
+        /* Publish our last-known outbound state, so the server's view of us
+         * stays consistent across drops. */
+        private void PublishState()
+        {
+            if (_haveFreq)    FireAndForget("freq_change",    FreqPayload());
+            if (_haveTxState) FireAndForget("tx_report",      new JObject { ["mode"] = _lastMode, ["transmitting"] = _lastTransmitting });
+            if (_haveMessage) FireAndForget("message_update", new JObject { ["message"] = _lastMessage });
+        }
+
+        /* "41{...}" or "44{...}" with a reason: the server refused us.  It checks
+         * nothing for viewers, so only a refused reporting connection changes
+         * anything; the reconnect that follows then asks to view only. */
+        private void OnRefused(string packet, string role)
+        {
+            if (string.Equals(role, "view", StringComparison.Ordinal)) return;
+            string reason = "";
+            try
+            {
+                var o = ParseJsonNoDates(packet.Substring(2)) as JObject;
+                reason = (o?["message"] ?? (o?["data"] as JObject)?["message"])?.ToString() ?? "";
+            }
+            catch { }
+            _refusalReason = reason.Length > 0 ? reason : "no reason given";
+            _refused = true;
+            Common.LogReporter("Reporting refused by the server for call=" + Callsign + ": " + _refusalReason
+                + " -- viewing only");
+            ReportingRefused?.Invoke(this, _refusalReason);
+        }
+
+        private void HandlePacket(string packet, string role)
         {
             if (packet.Length == 0) return;
             char type = packet[0];
@@ -463,15 +520,15 @@ namespace Thetis.FreeDVReporter
                     catch (Exception ex) { Log("event parse failed: " + ex.Message + " on: " + packet); }
                     return;
                 }
-                if (sub == '4')
+                if (sub == '4' || sub == '1')
                 {
-                    Log("server error: " + packet.Substring(2));
-                    return;
-                }
-                if (sub == '1')
-                {
-                    Log("server disconnect");
-                    return;
+                    /* Connect error, or the server disconnected us from the
+                     * namespace.  This server refuses a connection the second
+                     * way: it acknowledges it and then sends "41" with a
+                     * reason.  Nothing more arrives on this connection, so
+                     * drop it and let the run loop reconnect. */
+                    if (packet.Length > 2) OnRefused(packet, role);
+                    throw new Exception("server disconnect: " + packet.Substring(2));
                 }
             }
             /* Other packet types ignored (binary events, acks, upgrades). */
@@ -479,6 +536,13 @@ namespace Thetis.FreeDVReporter
 
         private void HandleEvent(string name, JToken payload)
         {
+            if (name == "connection_successful")
+            {
+                Log("connection_successful");
+                _joined = true;
+                PublishState();
+                return;
+            }
             // Dual-RX: the RX2 client opts out of inbound station updates
             // so we don't double-process the global station list.
             if (IgnoreInboundStations) return;
@@ -512,9 +576,6 @@ namespace Thetis.FreeDVReporter
                     }
                     break;
                 }
-                case "connection_successful":
-                    Log("connection_successful");
-                    break;
                 case "qsy_request":
                 {
                     /* Server pushes the requester's callsign, the target
@@ -529,11 +590,13 @@ namespace Thetis.FreeDVReporter
                         if (f != null && f.Type != JTokenType.Null) fhz = f.Value<ulong>();
                     }
                     catch { fhz = 0; }
+                    string qsySideband = ParseSideband(payload?["sideband"]);
                     var msg = payload?["message"]?.ToString() ?? "";
                     double freqMHz = fhz / 1e6;
                     string msgShort = string.IsNullOrEmpty(msg) ? "" : (" msg=\"" + msg + "\"");
                     Common.LogReporter("QSY received: from=" + (string.IsNullOrEmpty(call) ? "(unknown)" : call)
-                        + " freq=" + freqMHz.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) + " MHz" + msgShort);
+                        + " freq=" + freqMHz.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) + " MHz "
+                        + qsySideband + msgShort);
                     var handler = QsyRequestReceived;
                     if (handler != null)
                     {
@@ -541,12 +604,20 @@ namespace Thetis.FreeDVReporter
                         {
                             Callsign    = call,
                             FrequencyHz = fhz,
+                            Sideband    = qsySideband,
                             Message     = msg,
                         });
                     }
                     break;
                 }
             }
+        }
+
+        /* Anything but USB / LSB means the station did not say. */
+        private static string ParseSideband(JToken t)
+        {
+            string s = t?.ToString() ?? "";
+            return (s == "USB" || s == "LSB") ? s : "";
         }
 
         private void UpsertStation(JToken p, bool isRxReport)
@@ -570,6 +641,7 @@ namespace Thetis.FreeDVReporter
             if (p["version"]       != null) st.Version    = p["version"].ToString();
             if (p["rx_only"]       != null) st.RxOnly     = p["rx_only"].Type == JTokenType.Boolean && (bool)p["rx_only"];
             if (p["freq"]          != null) st.FrequencyHz = (ulong)p["freq"].Value<long>();
+            if (p["sideband"]      != null) st.Sideband   = ParseSideband(p["sideband"]);
             if (p["mode"]          != null) { if (isRxReport) st.LastRxMode = p["mode"].ToString(); else st.Mode = p["mode"].ToString(); }
             if (p["transmitting"]  != null) {
                 st.Transmitting = p["transmitting"].Type == JTokenType.Boolean && (bool)p["transmitting"];

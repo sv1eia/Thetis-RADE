@@ -71,5 +71,27 @@
 #define RADC_V2_SNR_CORR_A  1.24392558f     /* SNR linear correction slope */
 #define RADC_V2_SNR_CORR_B  3.33253932f     /* SNR linear correction offset (dB) */
 #define RADC_V2_AGC_TARGET_DB (-3.0)        /* AGC RMS target = 1.0 * 10^(-3/20) */
+#define RADC_V2_AGC_ALPHA   0.99875f        /* per-sample IIR for the AGC power estimate (tau ~0.1 s) */
+
+/* PI (type 2) timing loop */
+#define RADC_V2_TIMING_KP           0.002f  /* proportional gain */
+#define RADC_V2_TIMING_KI           2E-6f   /* integral gain */
+#define RADC_V2_TIMING_RATE_MAX_PPM 250.0f  /* clamp on the tracked clock offset */
+
+/* Wrong-carrier detector and mistune direction (see update_wrong_k()) */
+#define RADC_V2_WK_N          16            /* symbols in the frame-to-frame correlation */
+#define RADC_V2_DIR_D         4             /* lag offset (samples) for the direction estimate */
+#define RADC_V2_WK_BUF_SIZE   ((RADC_V2_WK_N + 2) * RADC_V2_SYM_LEN + RADC_V2_DIR_D)
+#define RADC_V2_WK_T          0.08f         /* idle: veto acquisition when rho is below this */
+#define RADC_V2_WK_SYNC_ALPHA 0.96f         /* sync: IIR coefficient for the smoothed rho (~0.5 s) */
+#define RADC_V2_WK_SYNC_T     (-0.05f)      /* sync: drop to idle when the smoothed rho is below this */
+#define RADC_V2_DIR_BIAS      1.74f         /* model-specific slope with carriers aligned (deg/sample) */
+#define RADC_V2_DIR_T         1.0f          /* threshold on |slope - bias| (deg/sample) */
+#define RADC_V2_DIR_NMIN      50            /* minimum symbols of evidence */
+#define RADC_V2_DIR_TIMEOUT   100           /* symbols the direction stays active after a veto/drop */
+
+/* Tx SSB band-pass filter (the model was trained under this filter) */
+#define RADC_V2_TX_BPF_LOW_HZ   300.0f
+#define RADC_V2_TX_BPF_HIGH_HZ  2700.0f
 
 #endif /* RADC_CONST_V2_H */

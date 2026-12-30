@@ -59,3 +59,38 @@ The LGPL of codec2 means the vendored slice must remain available under
 LGPL.  ChannelMaster.dll links against it as a static library; the
 LGPL "library exception" applies as long as users can substitute their
 own codec2 build.
+
+
+V2 text codec (v2/)
+===================
+
+Purpose
+-------
+RADE V2 has no data bits in its EOO frame.  The callsign is streamed instead,
+one BPSK symbol per modem frame, as repeating LDPC(112,56) blocks of 8
+characters with a CRC8 (up to 32 characters, 'A'-'Z' '0'-'9' '/').  This is the
+wire format of FreeDV 3.0.  The V1 codec in src/ is kept for RADE V1.
+
+Sources
+-------
+https://github.com/freedv/freedv-backend  tag v2.0.0 (43761e3)
+    src/pipeline/rade_text.cpp/.h   ->  v2/rade_text_v2.cpp/.h
+    src/pipeline/ldpc_code.h        ->  v2/ldpc_code.h
+    src/pipeline/HRA_56_56.h        ->  v2/HRA_56_56.h          (unmodified)
+    src/util/audio_spin_mutex.h     ->  v2/audio_spin_mutex.h
+    src/util/freedv_sanitizers.h    ->  v2/freedv_sanitizers.h  (unmodified)
+
+Local modifications
+-------------------
+rade_text_v2.cpp/.h
+    - all public names changed from rade_text_* to rade_text_v2_*, because the
+      V1 codec uses the same names
+    - logging goes to the no-op stub in src/ulog_stub.h
+ldpc_code.h
+    - comments changed to plain ASCII
+audio_spin_mutex.h
+    - the x86-64 pause hint is also used when building with MSVC
+
+License
+-------
+BSD 2-clause  (Mooneer Salem, freedv-backend)

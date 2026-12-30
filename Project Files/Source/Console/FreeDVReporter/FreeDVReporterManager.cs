@@ -39,6 +39,7 @@ namespace Thetis.FreeDVReporter
         private static Console.TuneChanged            _tuneHandler;
         private static Console.TwoToneChanged         _twoToneHandler;
         private static Console.RX2EnabledChanged      _rx2EnabledHandler;
+        private static Console.ModeChanged            _modeHandler;
 
         /* Last value we sent to the server.  Recomputed from
          * MOX && !TUN && !TwoTone whenever any of those flips. */
@@ -113,6 +114,31 @@ namespace Thetis.FreeDVReporter
          * live via SetReportingEnabled. */
         private static bool _reportingEnabled = true;
 
+        /* Secure connection (wss, port 443).  Default on, like FreeDV. */
+        private static bool _useTls = true;
+        public static void SetUseTls(bool on)
+        {
+            if (_useTls == on) return;
+            _useTls = on;
+            Log("SetUseTls(" + on + ")");
+            foreach (var c in new[] { _client, _clientRx2 })
+            {
+                if (c == null) continue;
+                try { c.UseTls = on; c.Stop(); c.Start(); } catch { }
+            }
+        }
+
+        /* Decoded text is only passed on when all of it is a callsign. */
+        private static string ReadRemoteCallsign(int rx)
+        {
+            var sb = new System.Text.StringBuilder(cmaster.RADAE_CALLSIGN_BUFFER);
+            cmaster.GetRadaeRemoteCallsign(rx, sb, sb.Capacity);
+            string call = sb.ToString().Trim().ToUpperInvariant();
+            if (RadeConventions.IsCallsign(call)) return call;
+            if (call.Length > 0) Log("RX" + (rx + 1) + " text is not a callsign, not reported: " + call);
+            return "";
+        }
+
         public static bool IsEnabled { get { return _client != null; } }
         public static FreeDVReporterClient Client { get { return _client; } }
 
@@ -151,7 +177,8 @@ namespace Thetis.FreeDVReporter
                 Callsign   = (callsign ?? "").Trim().ToUpperInvariant(),
                 GridSquare = (grid     ?? "").Trim().ToUpperInvariant(),
                 ClientName = CLIENT_NAME,
-                RxOnly     = false,
+                UseTls     = _useTls,
+                RxOnlySource = () => console.RXOnly,
                 Role       = _reportingEnabled ? "report" : "view",
             };
 
@@ -167,13 +194,13 @@ namespace Thetis.FreeDVReporter
             try
             {
                 CurrentFrequencyHz = (ulong)Math.Round(console.VFOAFreq * 1e6);
-                _client.EmitFreqChange(CurrentFrequencyHz);
+                _client.EmitFreqChange(CurrentFrequencyHz, RadeConventions.SidebandOf(console.RX1DSPMode));
                 /* Seed the VFOB cache too so "Track RX2" has a starting
                  * frequency before the user touches VFOB.  The wire-side
                  * EmitFreqChange is harmless if _clientRx2 is still null
                  * here (the per-RX VIS opens that client later). */
                 _currentFrequencyRx2Hz = (ulong)Math.Round(console.VFOBFreq * 1e6);
-                _clientRx2?.EmitFreqChange(_currentFrequencyRx2Hz);
+                _clientRx2?.EmitFreqChange(_currentFrequencyRx2Hz, RadeConventions.SidebandOf(console.RX2DSPMode));
                 _lastReportedTransmitting = ComputeRealTx(console);
                 _client.EmitTxReport(ModeTag(0), _lastReportedTransmitting);
                 if (!string.IsNullOrEmpty(msg)) _client.EmitMessageUpdate(msg);
@@ -198,7 +225,7 @@ namespace Thetis.FreeDVReporter
                      * cached _lastFreqHz is current; client suppresses
                      * the wire send when role=="view". */
                     CurrentFrequencyHz = (ulong)Math.Round(newFreq * 1e6);
-                    _client?.EmitFreqChange(CurrentFrequencyHz);
+                    _client?.EmitFreqChange(CurrentFrequencyHz, RadeConventions.SidebandOf(newMode));
                 }
                 catch { }
             };
@@ -210,7 +237,19 @@ namespace Thetis.FreeDVReporter
                 try
                 {
                     _currentFrequencyRx2Hz = (ulong)Math.Round(newFreq * 1e6);
-                    _clientRx2?.EmitFreqChange(_currentFrequencyRx2Hz);
+                    _clientRx2?.EmitFreqChange(_currentFrequencyRx2Hz, RadeConventions.SidebandOf(console.RX2DSPMode));
+                }
+                catch { }
+            };
+            // A mode change can change the sideband without touching the frequency.
+            _modeHandler = (rx, oldMode, newMode, oldBand, newBand) =>
+            {
+                try
+                {
+                    string sideband = RadeConventions.SidebandOf(newMode);
+                    if (sideband == RadeConventions.SidebandOf(oldMode)) return;
+                    if (rx == 2) _clientRx2?.EmitFreqChange(_currentFrequencyRx2Hz, sideband);
+                    else         _client?.EmitFreqChange(CurrentFrequencyHz, sideband);
                 }
                 catch { }
             };
@@ -228,6 +267,7 @@ namespace Thetis.FreeDVReporter
             console.VFOAFrequencyChangeHandlers += _vfoaHandler;
             console.VFOBFrequencyChangeHandlers += _vfobHandler;
             console.RX2EnabledChangedHandlers   += _rx2EnabledHandler;
+            console.ModeChangeHandlers          += _modeHandler;
 
             _radaePollTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             _radaePollTimer.Tick += OnRadaePoll;
@@ -278,7 +318,7 @@ namespace Thetis.FreeDVReporter
                 {
                     try
                     {
-                        _client.EmitFreqChange(CurrentFrequencyHz);
+                        _client.EmitFreqChange(CurrentFrequencyHz, RadeConventions.SidebandOf(_console.RX1DSPMode));
                         _lastReportedTransmitting = ComputeRealTx(_console);
                         _client.EmitTxReport(ModeTag(0), _lastReportedTransmitting);
                     }
@@ -288,28 +328,35 @@ namespace Thetis.FreeDVReporter
             catch { }
         }
 
-        /* Double-click a station row in the reporter dialog -> tune
-         * VFOA there and snap the operating mode, matching the
-         * chkRADAE-enable rule:
-         *   5.0 - 5.5 MHz (60 m) -> DIGU (regulatory USB convention)
-         *   <12 MHz              -> DIGL
-         *   >=12 MHz             -> DIGU
-         */
-        public static void TuneToFrequency(ulong hz)
+        /* Double-click a station row in the reporter dialog -> tune VFOA
+         * there, select the RADE version the station uses, and set the mode:
+         * the sideband the station reports, else the convention for the
+         * version and frequency.  A station that reports neither RADEV1 nor
+         * RADEV2 leaves the version alone.  Not while transmitting: a version
+         * change reopens the modem. */
+        public static void TuneToStation(StationInfo st)
         {
-            if (_console == null || hz == 0) return;
+            if (_console == null || st == null || st.FrequencyHz == 0) return;
+            if (_console.MOX) { Log("TuneToStation ignored while transmitting"); return; }
             try
             {
-                double mhz = hz / 1e6;
+                double mhz = st.FrequencyHz / 1e6;
                 _console.VFOAFreq = mhz;
-                DSPMode want;
-                if (mhz >= 5.0 && mhz < 5.5)   want = DSPMode.DIGU;
-                else if (mhz < 12.0)           want = DSPMode.DIGL;
-                else                           want = DSPMode.DIGU;
+
+                /* Through the Setup selector, so the console copy, the modem and
+                 * our own report all follow. */
+                if (!_console.IsSetupFormNull)
+                {
+                    if      (st.Mode == "RADEV1") _console.SetupForm.RADAEVersionRX1 = 0;
+                    else if (st.Mode == "RADEV2") _console.SetupForm.RADAEVersionRX1 = 1;
+                }
+                bool v2 = cmaster.GetRadaeProtocolV2(0) == 1;
+
+                DSPMode want = RadeConventions.ModeFor(mhz, v2, st.Sideband);
                 if (_console.RX1DSPMode != want) _console.RX1DSPMode = want;
-                Log("TuneToFrequency " + mhz.ToString("0.000000") + " MHz mode=" + want);
+                Log("TuneToStation " + mhz.ToString("0.000000") + " MHz mode=" + want + " " + (v2 ? "V2" : "V1"));
             }
-            catch (Exception ex) { Log("TuneToFrequency failed: " + ex.Message); }
+            catch (Exception ex) { Log("TuneToStation failed: " + ex.Message); }
         }
 
         private static void RecomputeTx(Console console)
@@ -466,7 +513,8 @@ namespace Thetis.FreeDVReporter
                         Callsign   = _client != null ? _client.Callsign   : "",
                         GridSquare = _client != null ? _client.GridSquare : "",
                         ClientName = CLIENT_NAME,
-                        RxOnly     = false,
+                        UseTls     = _useTls,
+                        RxOnlySource = () => _console != null && _console.RXOnly,
                         Role       = "report",
                         // Discard inbound rx_report on the RX2 connection --
                         // the primary RX1 connection already builds the
@@ -477,7 +525,7 @@ namespace Thetis.FreeDVReporter
                     try
                     {
                         _currentFrequencyRx2Hz = (ulong)Math.Round(_console.VFOBFreq * 1e6);
-                        _clientRx2.EmitFreqChange(_currentFrequencyRx2Hz);
+                        _clientRx2.EmitFreqChange(_currentFrequencyRx2Hz, RadeConventions.SidebandOf(_console.RX2DSPMode));
                         _lastReportedTransmittingRx2 = ComputeRealTxRx2(_console);
                         _clientRx2.EmitTxReport(ModeTag(1), _lastReportedTransmittingRx2);
                         if (!string.IsNullOrEmpty(_rx2Message))
@@ -509,11 +557,12 @@ namespace Thetis.FreeDVReporter
                     if (_vfoaHandler       != null) _console.VFOAFrequencyChangeHandlers -= _vfoaHandler;
                     if (_vfobHandler       != null) _console.VFOBFrequencyChangeHandlers -= _vfobHandler;
                     if (_rx2EnabledHandler != null) _console.RX2EnabledChangedHandlers   -= _rx2EnabledHandler;
+                    if (_modeHandler       != null) _console.ModeChangeHandlers          -= _modeHandler;
                 }
             }
             catch { }
             _moxHandler = null; _tuneHandler = null; _twoToneHandler = null;
-            _vfoaHandler = null; _vfobHandler = null; _rx2EnabledHandler = null;
+            _vfoaHandler = null; _vfobHandler = null; _rx2EnabledHandler = null; _modeHandler = null;
 
             try { _radaePollTimer?.Stop(); _radaePollTimer?.Dispose(); } catch { }
             _radaePollTimer = null;
@@ -586,19 +635,18 @@ namespace Thetis.FreeDVReporter
                 int snr  = cmaster.GetRadaeSnrDb(0);
 
                 /* Track the decoded callsign across the sync session.
-                 * The rade_text codec only fires on validated decodes
-                 * (LDPC parity + CRC8), so the seq counter ticks once
-                 * per successful EOO frame.  A change between polls
-                 * means a fresh EOO has just been decoded -- we use
+                 * The text codecs only fire on validated decodes (LDPC
+                 * parity + CRC8), so the seq counter ticks once per
+                 * decoded EOO frame (V1) or per received cycle of the
+                 * streamed text (V2).  A change between polls means a
+                 * callsign has just been decoded -- we use
                  * that edge below to drive the canonical "I received
                  * <callsign>" rx_report independent of the sync gate. */
                 int seq = cmaster.GetRadaeRemoteCallsignSeq(0);
                 bool freshDecode = seq != _lastCallsignSeq;
                 if (freshDecode)
                 {
-                    var sb = new System.Text.StringBuilder(16);
-                    cmaster.GetRadaeRemoteCallsign(0, sb, sb.Capacity);
-                    _lastDecodedCall = sb.ToString().Trim().ToUpperInvariant();
+                    _lastDecodedCall = ReadRemoteCallsign(0);
                     _lastCallsignSeq = seq;
                 }
 
@@ -655,9 +703,7 @@ namespace Thetis.FreeDVReporter
                     bool fresh2 = seq2 != _lastCallsignSeqRx2;
                     if (fresh2)
                     {
-                        var sb2 = new System.Text.StringBuilder(16);
-                        cmaster.GetRadaeRemoteCallsign(1, sb2, sb2.Capacity);
-                        _lastDecodedCallRx2 = sb2.ToString().Trim().ToUpperInvariant();
+                        _lastDecodedCallRx2 = ReadRemoteCallsign(1);
                         _lastCallsignSeqRx2 = seq2;
                     }
                     if (sync2 != 0 && _lastSyncRx2 == 0)

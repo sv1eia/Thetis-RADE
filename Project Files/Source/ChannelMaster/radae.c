@@ -42,6 +42,7 @@ Christos Nikolaou can be reached by email at : sv1eia@gmail.com
 
 /* FreeDV-GUI's reliable-text codec — vendored under lib/freedv_text/. */
 #include "rade_text.h"
+#include "rade_text_v2.h"
 
 #include "radae_micdsp.h"
 
@@ -137,7 +138,7 @@ static volatile long g_rx_in_clip_last_tick[RADAE_NRX]    = { 0, 0 };
 
 /* Per-RX most-recent decoded remote callsign.  Written by the
  * rade_text codec callback (rx-indexed via the user-state arg). */
-#define RADAE_REMOTE_CALL_CAP 16
+#define RADAE_REMOTE_CALL_CAP 33      /* 32 characters (V2 limit) + NUL */
 static char  g_rx_remote_callsign[RADAE_NRX][RADAE_REMOTE_CALL_CAP] = { { 0 } };
 static volatile long g_rx_remote_callsign_seq[RADAE_NRX] = { 0 };
 static volatile long g_eoo_decode_last_tick[RADAE_NRX]   = { 0 };
@@ -151,8 +152,33 @@ static volatile long g_eoo_decode_last_tick[RADAE_NRX]   = { 0 };
 static rade_text_t g_rade_text_tx                 = NULL;
 static rade_text_t g_rade_text_rx[RADAE_NRX]      = { NULL };
 
-#define RADAE_OWN_CALL_CAP 16
+/* V2 text codec: the callsign is streamed over the per-frame data symbol for the
+ * whole over (LDPC blocks, repeated).  Same split as above: one TX instance, one
+ * RX instance per receiver.  The RX state must be dropped whenever the position in
+ * the transmitter's cycle is lost; the reset has to run on the thread that feeds
+ * the symbols, so other threads only raise g_rx_text_v2_reset. */
+static rade_text_v2_t g_rade_text_v2_tx            = NULL;
+static rade_text_v2_t g_rade_text_v2_rx[RADAE_NRX] = { NULL };
+static volatile long  g_rx_text_v2_reset[RADAE_NRX] = { 0 };
+
+/* V2 tuning indicator per RX: +1 signal too high in audio frequency, -1 too low. */
+static volatile long  g_radae_mistune[RADAE_NRX]   = { 0 };
+
+/* Feature log for the loss test: encoder input and RX1 decoder output, 36 float32
+ * per 10 ms frame.  Off unless SetRadaeFeatureLog() is given a folder. */
+static FILE* g_feature_log_tx = NULL;
+static FILE* g_feature_log_rx = NULL;
+static volatile long g_feature_log_on = 0;
+
+#define RADAE_OWN_CALL_CAP 33         /* 32 characters (V2 limit; V1 sends the first 8) + NUL */
 static char g_tx_own_callsign[RADAE_OWN_CALL_CAP] = "";
+
+/* V2 auxiliary BPSK data-symbol channel (carries the callsign on V2, where the
+ * EOO has no data bits).  These hold the raw symbol accessible from the C#
+ * PORT primitives; the V2 text codec overrides the TX side while a callsign is
+ * set.  Stored as float bit-patterns for lock-free publish. */
+static volatile long g_radae_tx_data_sym          = (long)0xBF800000u; /* raw manual TX symbol (-1.0f) */
+static volatile long g_radae_rx_data_sym[RADAE_NRX] = { 0 };           /* last RX aux soft symbol (0.0f) */
 
 /* TX-side mic peak / clip publication (single, TX is single). */
 static volatile long g_tx_in_level_dbfs_q     = -120;
@@ -378,8 +404,9 @@ static void rebuild_tx_resamplers(int new_outrate, int outsize)
 }
 
 /* ============================================================
- * rade_text callback: fires on every successful LDPC+CRC decode of
- * an EOO frame.  state carries the rx index (cast through void*) so
+ * Text callback, shared by the V1 codec (once per decoded EOO frame) and
+ * the V2 codec (once per received cycle of the streamed text).  Fires only
+ * on a successful LDPC+CRC decode.  state carries the rx index (cast through void*) so
  * we know which receiver's callsign slot to update.
  * ============================================================ */
 
@@ -602,6 +629,24 @@ void create_radae(void)
         }
     }
 
+    if (g_rade_text_v2_tx == NULL)
+    {
+        g_rade_text_v2_tx = rade_text_v2_create();
+        if (g_rade_text_v2_tx != NULL && g_tx_own_callsign[0] != '\0')
+            rade_text_v2_generate_tx_string(g_rade_text_v2_tx, g_tx_own_callsign,
+                                            (int)strlen(g_tx_own_callsign));
+    }
+    for (rx = 0; rx < RADAE_NRX; rx++)
+    {
+        if (g_rade_text_v2_rx[rx] == NULL)
+        {
+            g_rade_text_v2_rx[rx] = rade_text_v2_create();
+            if (g_rade_text_v2_rx[rx] != NULL)
+                rade_text_v2_set_rx_callback(g_rade_text_v2_rx[rx], on_radae_text_rx,
+                                             (void*)(intptr_t)rx);
+        }
+    }
+
     radae_micdsp_create(48000);
 
     g_initialized = 1;
@@ -618,6 +663,7 @@ void destroy_radae(void)
     _InterlockedExchange(&g_radae_tx_enabled, 0);
 
     radae_micdsp_destroy();
+    SetRadaeFeatureLog(NULL);
 
     EnterCriticalSection(&g_radae_cs);
 
@@ -639,6 +685,7 @@ void destroy_radae(void)
         if (g_rade_eoo_bits_rx[rx])  { _aligned_free(g_rade_eoo_bits_rx[rx]);  g_rade_eoo_bits_rx[rx] = NULL; }
 
         if (g_rade_text_rx[rx]) { rade_text_destroy(g_rade_text_rx[rx]); g_rade_text_rx[rx] = NULL; }
+        if (g_rade_text_v2_rx[rx]) { rade_text_v2_destroy(g_rade_text_v2_rx[rx]); g_rade_text_v2_rx[rx] = NULL; }
         if (g_rade[rx])         { rade_close(g_rade[rx]);                g_rade[rx]         = NULL; }
     }
 
@@ -664,6 +711,7 @@ void destroy_radae(void)
     if (g_lpcnet_enc) { lpcnet_encoder_destroy(g_lpcnet_enc); g_lpcnet_enc = NULL; }
     rade_finalize();
     if (g_rade_text_tx) { rade_text_destroy(g_rade_text_tx); g_rade_text_tx = NULL; }
+    if (g_rade_text_v2_tx) { rade_text_v2_destroy(g_rade_text_v2_tx); g_rade_text_v2_tx = NULL; }
 
     g_initialized = 0;
 
@@ -907,6 +955,8 @@ PORT void SetRadaeProtocolV2(int rx, int on)
         _InterlockedExchange(&g_radae_sync[rx],      0);
         _InterlockedExchange(&g_radae_sync_prev[rx], 0);
         _InterlockedExchange(&g_radae_snr_db[rx],    0);
+        _InterlockedExchange(&g_radae_mistune[rx],   0);
+        _InterlockedExchange(&g_rx_text_v2_reset[rx], 1);
         {
             float zp[LPCNET_FRAME_SIZE];
             float zf[NB_TOTAL_FEATURES];
@@ -967,6 +1017,11 @@ PORT void SetRadaeMoxState(int mox)
     const long prev      = _InterlockedExchange(&g_radae_mox_state, new_state);
     if (prev && !new_state)
     {
+        /* Reception paused for the over without the modem losing sync: the received
+         * text no longer lines up with the transmitter's cycle. */
+        int rx;
+        for (rx = 0; rx < RADAE_NRX; rx++)
+            _InterlockedExchange(&g_rx_text_v2_reset[rx], 1);
         _InterlockedExchange(&g_radae_drain_blocks, 320);
         OutputDebugStringA("[RADAE] MOX 1->0 gate: drain window 320 blocks\n");
     }
@@ -1042,10 +1097,92 @@ PORT void SetRadaeEooCallsign(const char* callsign)
     {
         size_t n = strlen(callsign);
         if (n >= RADAE_OWN_CALL_CAP) n = RADAE_OWN_CALL_CAP - 1;
-        memcpy(g_tx_own_callsign, callsign, n);
-        g_tx_own_callsign[n] = '\0';
+        /* Only on a change: re-encoding restarts the V2 stream at its first symbol. */
+        if (strlen(g_tx_own_callsign) != n || memcmp(g_tx_own_callsign, callsign, n) != 0)
+        {
+            memcpy(g_tx_own_callsign, callsign, n);
+            g_tx_own_callsign[n] = '\0';
+            if (g_rade_text_v2_tx != NULL)
+                rade_text_v2_generate_tx_string(g_rade_text_v2_tx, g_tx_own_callsign, (int)n);
+        }
     }
     LeaveCriticalSection(&g_radae_cs);
+}
+
+/* ============================================================
+ * V2 text channel (callsign over the per-frame BPSK data symbol).
+ * ============================================================ */
+
+/* Next data symbol for the V2 encoder, once per modem frame on the TX thread: the
+ * streamed callsign, or the raw symbol (SetRadaeTxDataSymbol) when none is set. */
+static float radae_v2_next_tx_symbol(void)
+{
+    union { float f; long l; } u;
+    if (g_rade_text_v2_tx != NULL && g_tx_own_callsign[0] != '\0')
+        return rade_text_v2_tx_next_symbol(g_rade_text_v2_tx);
+    u.l = _InterlockedAnd(&g_radae_tx_data_sym, (long)0xffffffff);
+    return u.f;
+}
+
+PORT int GetRadaeMistune(int rx)
+{
+    if (!radae_rx_valid(rx)) return 0;
+    if (!_InterlockedAnd(&g_radae_rx_enabled[rx], 1)) return 0;
+    return (int)_InterlockedAnd(&g_radae_mistune[rx], (long)0xffffffff);
+}
+
+/* Write the features going into the encoder and coming out of the RX1 decoder to
+ * rade_features_tx.f32 and rade_features_rx.f32 in the given folder, for comparison
+ * with the reference loss.py.  NULL or "" stops and closes the files. */
+PORT void SetRadaeFeatureLog(const wchar_t* folder)
+{
+    FILE* tx = NULL;
+    FILE* rx = NULL;
+    if (!g_radae_cs_inited) return;
+    if (folder != NULL && folder[0] != L'\0')
+    {
+        wchar_t path[520];
+        _snwprintf_s(path, 520, _TRUNCATE, L"%ls\\rade_features_tx.f32", folder);
+        if (_wfopen_s(&tx, path, L"wb") != 0) tx = NULL;
+        _snwprintf_s(path, 520, _TRUNCATE, L"%ls\\rade_features_rx.f32", folder);
+        if (_wfopen_s(&rx, path, L"wb") != 0) rx = NULL;
+    }
+    EnterCriticalSection(&g_radae_cs);
+    if (g_feature_log_tx != NULL) fclose(g_feature_log_tx);
+    if (g_feature_log_rx != NULL) fclose(g_feature_log_rx);
+    g_feature_log_tx = tx;
+    g_feature_log_rx = rx;
+    _InterlockedExchange(&g_feature_log_on, (tx != NULL || rx != NULL) ? 1 : 0);
+    LeaveCriticalSection(&g_radae_cs);
+}
+
+static void radae_feature_log(int is_tx, const float* features, int n)
+{
+    FILE* f;
+    if (!_InterlockedAnd(&g_feature_log_on, 1)) return;
+    EnterCriticalSection(&g_radae_cs);
+    f = is_tx ? g_feature_log_tx : g_feature_log_rx;
+    if (f != NULL) fwrite(features, sizeof(float), (size_t)n, f);
+    LeaveCriticalSection(&g_radae_cs);
+}
+
+/* ---- Raw data-symbol PORT primitives (C# access to the V2 aux channel) ----
+ * SetRadaeTxDataSymbol sets the manual TX symbol used only when no callsign is
+ * set (the text codec owns the channel otherwise); GetRadaeRxDataSymbol
+ * returns the last decoded soft symbol.  Both are lock-free via float bits. */
+PORT void SetRadaeTxDataSymbol(float symbol)
+{
+    union { float f; long l; } u;
+    u.f = symbol;
+    _InterlockedExchange(&g_radae_tx_data_sym, u.l);
+}
+
+PORT float GetRadaeRxDataSymbol(int rx)
+{
+    union { float f; long l; } u;
+    if (rx < 0 || rx >= RADAE_NRX) return 0.0f;
+    u.l = _InterlockedAnd(&g_radae_rx_data_sym[rx], (long)0xffffffff);
+    return u.f;
 }
 
 /* ============================================================
@@ -1179,6 +1316,7 @@ void xradae_rx(int rx, double* rbuff_io)
             else if (nout > 0)
             {
                 int j;
+                if (rx == 0) radae_feature_log(0, g_rade_rx_features[rx], nout);
                 for (j = 0; j < nout; j++)
                 {
                     g_rx_pending_features[rx][g_rx_pending_features_n[rx]++] = g_rade_rx_features[rx][j];
@@ -1191,6 +1329,22 @@ void xradae_rx(int rx, double* rbuff_io)
                                         g_rx_speech_fifo_cap[rx], fpcm, LPCNET_FRAME_SIZE,
                                         &g_rx_ovrun_count[rx], "rx.speech_fifo");
                     }
+                }
+            }
+
+            /* V2 text channel: one data symbol per decoded frame.  A decoded callsign
+             * arrives through on_radae_text_rx, like the V1 one. */
+            if ((int)_InterlockedAnd(&g_radae_protocol_v2[rx], 1))
+            {
+                if (_InterlockedExchange(&g_rx_text_v2_reset[rx], 0) && g_rade_text_v2_rx[rx] != NULL)
+                    rade_text_v2_rx_reset(g_rade_text_v2_rx[rx]);
+                if (nout > 0)
+                {
+                    union { float f; long l; } u;
+                    u.f = rade_rx_get_data_symbol(g_rade[rx]);
+                    _InterlockedExchange(&g_radae_rx_data_sym[rx], u.l);
+                    if (g_rade_text_v2_rx[rx] != NULL)
+                        rade_text_v2_rx_symbol(g_rade_text_v2_rx[rx], u.f);
                 }
             }
 
@@ -1207,9 +1361,13 @@ void xradae_rx(int rx, double* rbuff_io)
                     g_rx_remote_callsign[rx][0] = '\0';
                     if (g_radae_cs_inited) LeaveCriticalSection(&g_radae_cs);
                 }
+                /* Position in the transmitter's text cycle is lost along with sync. */
+                if (prev_sync && !new_sync)
+                    _InterlockedExchange(&g_rx_text_v2_reset[rx], 1);
                 _InterlockedExchange(&g_radae_sync[rx], new_sync);
             }
-            _InterlockedExchange(&g_radae_snr_db[rx], rade_snrdB_3k_est(g_rade[rx]));
+            _InterlockedExchange(&g_radae_mistune[rx], (long)rade_mistune(g_rade[rx]));
+            _InterlockedExchange(&g_radae_snr_db[rx], (long)lroundf(rade_snrdB_3k_est(g_rade[rx])));
 
             nin = rade_nin(g_rade[rx]);
         }
@@ -1279,11 +1437,14 @@ void xradae_rx(int rx, double* rbuff_io)
 
 /* Per-protocol modem-output scale into the WDSP TX modulator.  V1's library
  * output is tanh-saturated to ~full scale; V2's is the un-gained raw IDFT, a
- * little lower (measured modem-RMS ratio V1/V2 ~= 1.32, about 2.4 dB).  V2's
- * scale is set so its average modem power matches V1's (0.66 ~= 0.5 * 1.32).
+ * little lower (measured modem-RMS ratio V1/V2 ~= 1.32, about 2.4 dB).  V2 has
+ * the lower peak-to-average ratio (~3.4 dB against ~4.4 dB for V1), so its scale
+ * is set for about the same peak power as V1 (within 0.2 dB), not the same
+ * average.  With the default 3 dB ALC maximum gain both then just reach the ALC
+ * limit, and V2 averages about 1 dB more power than V1.
  * Tune these two numbers if the on-air levels need rebalancing. */
 #define RADE_TX_SCALE_V1  0.5f
-#define RADE_TX_SCALE_V2  0.66f
+#define RADE_TX_SCALE_V2  0.72f
 
 void xradae_tx(double* mic_io)
 {
@@ -1430,6 +1591,7 @@ void xradae_tx(double* mic_io)
         }
 
         lpcnet_compute_single_frame_features(g_lpcnet_enc, frame_i16, feats, g_opus_arch);
+        radae_feature_log(1, feats, NB_TOTAL_FEATURES);
 
         for (i = 0; i < NB_TOTAL_FEATURES; i++)
         {
@@ -1439,8 +1601,12 @@ void xradae_tx(double* mic_io)
                 g_tx_features_buf_n = 0;
                 if (!bypass_core)
                 {
-                    int n_modem = rade_tx(g_rade[tx_rx], g_rade_tx_out, g_tx_features_buf);
+                    int n_modem;
                     int j;
+                    /* V2: the callsign rides on this modem frame's data symbol. */
+                    if ((int)_InterlockedAnd(&g_radae_protocol_v2[tx_rx], 1))
+                        rade_tx_set_data_symbol(g_rade[tx_rx], radae_v2_next_tx_symbol());
+                    n_modem = rade_tx(g_rade[tx_rx], g_rade_tx_out, g_tx_features_buf);
                     if (n_modem > 0)
                     {
                         int avail = (g_rade_n_tx_out[tx_rx] > n_modem) ? n_modem : g_rade_n_tx_out[tx_rx];

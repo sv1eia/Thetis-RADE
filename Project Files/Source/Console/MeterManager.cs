@@ -41314,7 +41314,7 @@ namespace Thetis
                  * same "RADE Last Callsign" meter type follows whichever
                  * receiver the container is bound to. */
                 int radeRx = (m != null && m.RX == 2) ? 1 : 0;
-                var sb = new System.Text.StringBuilder(16);
+                var sb = new System.Text.StringBuilder(cmaster.RADAE_CALLSIGN_BUFFER);
                 cmaster.GetRadaeRemoteCallsign(radeRx, sb, sb.Capacity);
                 string sCall = sb.ToString().Trim();
                 bool empty = string.IsNullOrEmpty(sCall);
@@ -41333,6 +41333,11 @@ namespace Thetis
                 // callsign: centred, near the top, kept fully inside the item area (no overlap with the next meter)
                 float callSize = (rect.Width / 52f) * 2.2f;
                 SizeF szCall = measureString(sDraw, t.FontFamily, t.Style, callSize);
+                if (szCall.Width > w * 0.96f) // long callsign with prefix / suffix: shrink to fit
+                {
+                    callSize *= (w * 0.96f) / szCall.Width;
+                    szCall = measureString(sDraw, t.FontFamily, t.Style, callSize);
+                }
                 float callY = y + (h * 0.15f);
                 if (callY + szCall.Height > y + (h * 0.98f)) callY = y + (h * 0.98f) - szCall.Height; // keep bottom inside
                 if (callY < y) callY = y;

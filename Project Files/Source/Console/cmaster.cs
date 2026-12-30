@@ -146,7 +146,7 @@ namespace Thetis
         public static extern void SetTCIRxAudioMonVol(int id, double vol);
         // end tci
 
-        // radae FreeDV RADEV1 digital voice integration -- dual-RX:
+        // radae FreeDV RADE V1/V2 digital voice integration -- dual-RX:
         // RX-side getters/setters take an `int rx` argument (0 = RX1,
         // 1 = RX2).  TX-side and global PORTs are parameterless.
         [DllImport("ChannelMaster.dll", EntryPoint = "SetRadaeRxEnabled", CallingConvention = CallingConvention.Cdecl)]
@@ -222,6 +222,25 @@ namespace Thetis
 
         [DllImport("ChannelMaster.dll", EntryPoint = "SetRadaeEooCallsign", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
         public static extern void SetRadaeEooCallsign([MarshalAs(UnmanagedType.LPStr)] string callsign);
+
+        // V2 auxiliary BPSK data-symbol channel (raw primitives; the V2 callsign
+        // codec drives the TX side automatically when an EOO callsign is set).
+        [DllImport("ChannelMaster.dll", EntryPoint = "SetRadaeTxDataSymbol", CallingConvention = CallingConvention.Cdecl)]
+        public static extern void SetRadaeTxDataSymbol(float symbol);
+        [DllImport("ChannelMaster.dll", EntryPoint = "GetRadaeRxDataSymbol", CallingConvention = CallingConvention.Cdecl)]
+        public static extern float GetRadaeRxDataSymbol(int rx);
+
+        // V2 tuning indicator: +1 signal too high in audio frequency, -1 too low, 0 none.
+        [DllImport("ChannelMaster.dll", EntryPoint = "GetRadaeMistune", CallingConvention = CallingConvention.Cdecl)]
+        public static extern int GetRadaeMistune(int rx);
+
+        // Feature log for the loss test; null or "" stops it.
+        [DllImport("ChannelMaster.dll", EntryPoint = "SetRadaeFeatureLog", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+        public static extern void SetRadaeFeatureLog([MarshalAs(UnmanagedType.LPWStr)] string folder);
+
+        // Longest callsign the V2 text channel carries, plus the terminating NUL:
+        // the buffer size for GetRadaeRemoteCallsign.
+        public const int RADAE_CALLSIGN_BUFFER = 33;
 
         [DllImport("ChannelMaster.dll", EntryPoint = "SetRadaeMicScale", CallingConvention = CallingConvention.Cdecl)]
         public static extern void SetRadaeMicScale(double scale);
@@ -1213,9 +1232,9 @@ namespace Thetis
         public static void CMSetTXAPanelGain1(int channel)
         {
             // [VAC1/RADE separation] When RADE TX is on, xpanel sees the
-            // modem audio out of xradae_tx, not voice.  RADE_TX_SCALE
-            // (=0.5f) already sets the modem to ~-6 dBFS, the correct SSB
-            // operating point.  Force xpanel.gain1 = 1.0 so VAC1 TX Gain
+            // modem audio out of xradae_tx, not voice.  The per-protocol
+            // RADE_TX_SCALE_V1 / RADE_TX_SCALE_V2 already set the modem to the
+            // correct SSB operating point.  Force xpanel.gain1 = 1.0 so VAC1 TX Gain
             // cannot accidentally re-scale the modem via the legacy
             // VACPreamp branch (which fires for !VACEnabled + DIGU/DIGL).
             // "RADE Mic level" stays the only TX-side encoder-input knob.

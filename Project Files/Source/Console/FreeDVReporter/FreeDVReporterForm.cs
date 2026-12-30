@@ -114,12 +114,13 @@ namespace Thetis.FreeDVReporter
         private const int COL_RXM  = 11;
         private const int COL_SNR  = 12;
         private const int COL_UPD  = 13;
+        private const int COL_SB   = 14;    /* shown right after MHz */
 
         private static readonly string[] COL_HEADERS =
         {
             "Callsign", "Locator", "km", "Hdg", "Version",
             "MHz", "Mode", "Status", "Msg", "Last TX",
-            "RX Call", "RX Mode", "SNR", "Updated"
+            "RX Call", "RX Mode", "SNR", "Updated", "SB"
         };
 
         /* Static so column visibility, band selection, idle filter etc.
@@ -174,6 +175,7 @@ namespace Thetis.FreeDVReporter
             _client.StationsChanged        += OnStationsChanged;
             _client.ConnectionStateChanged += OnConnStateChanged;
             _client.QsyRequestReceived     += OnQsyRequestReceived;
+            _client.ReportingRefused       += OnReportingRefused;
 
             /* Subscribe to RX2 enable changes so the "Track RX2" button
              * follows the console chkRX2 state.  Uses the explicit _console
@@ -221,6 +223,7 @@ namespace Thetis.FreeDVReporter
                     _client.StationsChanged        -= OnStationsChanged;
                     _client.ConnectionStateChanged -= OnConnStateChanged;
                     _client.QsyRequestReceived     -= OnQsyRequestReceived;
+                    _client.ReportingRefused       -= OnReportingRefused;
                     refreshTimer?.Stop();
                     if (_rx2EnabledHandler != null)
                     {
@@ -617,9 +620,8 @@ namespace Thetis.FreeDVReporter
             };
 
             /* Double-click a station row -> tune VFOA to that station's
-             * reported frequency and snap the operating mode to DIGL
-             * (<12 MHz) or DIGU (>=12 MHz).  The sid is stashed on each
-             * row's Tag at creation. */
+             * reported frequency, with its RADE version and sideband.  The
+             * sid is stashed on each row's Tag at creation. */
             grid.CellDoubleClick += (s, e) =>
             {
                 if (e.RowIndex < 0 || e.RowIndex >= grid.Rows.Count) return;
@@ -628,7 +630,7 @@ namespace Thetis.FreeDVReporter
                 StationInfo st;
                 if (!_client.Stations.TryGetValue(sid, out st)) return;
                 if (st.FrequencyHz == 0) return;
-                FreeDVReporterManager.TuneToFrequency(st.FrequencyHz);
+                FreeDVReporterManager.TuneToStation(st);
             };
 
             /* Sticky-top scroll tracking.  User scroll gestures (wheel,
@@ -687,7 +689,7 @@ namespace Thetis.FreeDVReporter
 
         private void BuildColumns()
         {
-            int[] widths = { 90, 70, 60, 50, 90, 90, 60, 70, 220, 80, 80, 70, 50, 80 };
+            int[] widths = { 90, 70, 60, 50, 90, 90, 60, 70, 220, 80, 80, 70, 50, 80, 40 };
             for (int i = 0; i < COL_HEADERS.Length; i++)
             {
                 bool numeric = (i == COL_KM || i == COL_HDG || i == COL_MHZ || i == COL_SNR);
@@ -714,6 +716,8 @@ namespace Thetis.FreeDVReporter
                 if (numeric) col.ValueType = typeof(double);
                 grid.Columns.Add(col);
             }
+            grid.Columns[COL_SB].ToolTipText = "Sideband the station reports (blank if it does not report one)";
+            grid.Columns[COL_SB].DisplayIndex = COL_MHZ + 1;
             /* Default sort: km ascending (closest stations first). */
             grid.Sort(grid.Columns[COL_KM], System.ComponentModel.ListSortDirection.Ascending);
         }
@@ -764,6 +768,25 @@ namespace Thetis.FreeDVReporter
             try { BeginInvoke(new Action(() => { lblConn.Text = "Connection: " + state; UpdateRequestQsyEnabled(); })); } catch { }
         }
 
+        /* The server does not accept our callsign.  The client carries on as a
+         * viewer; tell the operator why nothing of theirs is shown. */
+        private void OnReportingRefused(object sender, string reason)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    MessageBox.Show(this,
+                        "The FreeDV Reporter server refused the callsign \"" + _client.Callsign + "\"."
+                        + "\r\n\r\nReason: " + reason
+                        + "\r\n\r\nThe station list is still shown, but your station is not reported.  Check the callsign in Setup, DSP, RADE.",
+                        "FreeDV Reporter", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }));
+            }
+            catch { }
+        }
+
         /* Inbound qsy_request -- the server tells us another station has
          * asked US to QSY to a specific frequency.  Mirror freedv-gui:
          * show a modal box with requester callsign + target frequency.
@@ -780,7 +803,8 @@ namespace Thetis.FreeDVReporter
                 {
                     string call = string.IsNullOrEmpty(e.Callsign) ? "(unknown)" : e.Callsign;
                     string freqMHz = (e.FrequencyHz / 1e6).ToString("F6") + " MHz";
-                    string body = call + " requests QSY to " + freqMHz;
+                    string body = call + " requests QSY to " + freqMHz
+                                  + (string.IsNullOrEmpty(e.Sideband) ? "" : " " + e.Sideband);
                     if (!string.IsNullOrEmpty(e.Message)) body += "\r\n\r\nMessage: " + e.Message;
                     MessageBox.Show(this, body, "FreeDV Reporter -- QSY Request",
                                     MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -817,7 +841,7 @@ namespace Thetis.FreeDVReporter
                 else if (sid == _client?.MySid)            { ok = false; tip = "You can't request a QSY from yourself."; }
                 else if (FreeDVReporterManager.CurrentFrequencyHz == 0UL)
                                                             { ok = false; tip = "TX frequency not yet known."; }
-                else if (string.Equals(_client?.Role, "view", StringComparison.Ordinal))
+                else if (_client == null || _client.IsViewOnly)
                                                             { ok = false; tip = "View-only mode cannot request QSY."; }
             }
             catch { ok = false; }
@@ -835,7 +859,7 @@ namespace Thetis.FreeDVReporter
             if (string.IsNullOrEmpty(sid)) return;
             ulong fhz = FreeDVReporterManager.CurrentFrequencyHz;
             if (fhz == 0UL) return;
-            if (string.Equals(_client?.Role, "view", StringComparison.Ordinal)) return;
+            if (_client == null || _client.IsViewOnly) return;
             try { _client.EmitQsyRequest(sid, fhz, ""); } catch { }
             /* Selection intentionally NOT cleared here -- the user may
              * want to re-send or visually confirm which row they targeted. */
@@ -980,6 +1004,7 @@ namespace Thetis.FreeDVReporter
                      * Sorting stays numeric because the cell holds the
                      * rounded double, not a pre-formatted string. */
                     SetCell(row, COL_MHZ, st.FrequencyHz > 0 ? Math.Round(st.FrequencyHz / 1.0e6, 4) : UNKNOWN_NUMBER);
+                    SetCell(row, COL_SB, st.Sideband);
                     SetCell(row, COL_MODE, st.Mode);
                     SetCell(row, COL_STAT, st.RxOnly ? "RX Only" : (st.Transmitting ? "TX" : ""));
                     SetCell(row, COL_MSG,  st.Message);

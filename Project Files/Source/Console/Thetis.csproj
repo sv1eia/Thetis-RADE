@@ -521,6 +521,7 @@
     </Compile>
     <Compile Include="FreeDVReporter\FreeDVReporterManager.cs" />
     <Compile Include="FreeDVReporter\Maidenhead.cs" />
+    <Compile Include="FreeDVReporter\RadeConventions.cs" />
     <Compile Include="Andromeda\displaysettingsform.cs">
       <SubType>Form</SubType>
     </Compile>

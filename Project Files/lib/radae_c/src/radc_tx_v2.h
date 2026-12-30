@@ -24,6 +24,7 @@
 #include "radc_modem_v2.h"   /* radc_cf, RADE_COMP (via radc_types.h) */
 #include "radc_mod_v2.h"
 #include "radc_enc_v2.h"
+#include "radc_bpf.h"
 
 typedef struct {
     radc_modem_v2 modem;
@@ -32,9 +33,11 @@ typedef struct {
     int           auxdata;
     int           num_features;   /* 20, or 21 with auxdata */
     float         data_symbol;    /* BPSK aux data symbol (+1.0 or -1.0), default -1.0 */
+    int           bpf_en;
+    radc_bpf      bpf;            /* 300-2700 Hz SSB filter, continuous across data and EOO frames */
 } rade_tx_v2_state;
 
-int rade_tx_v2_init(rade_tx_v2_state *tx, int auxdata);
+int rade_tx_v2_init(rade_tx_v2_state *tx, int auxdata, int bpf_en);
 int rade_tx_v2_n_features_in(const rade_tx_v2_state *tx);   /* floats consumed per modem frame (144) */
 int rade_tx_v2_n_samples_out(const rade_tx_v2_state *tx);   /* Nmf (320) */
 int rade_tx_v2_n_eoo_out(const rade_tx_v2_state *tx);       /* Neoo (960) */

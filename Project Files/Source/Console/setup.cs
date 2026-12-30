@@ -2343,6 +2343,7 @@ namespace Thetis
             udRadaeMicEQMid_ValueChanged(this, e);
             udRadaeMicEQTreble_ValueChanged(this, e);
             udRadaeMicEQVol_ValueChanged(this, e);
+            chkRadaeReporterTls_CheckedChanged(this, e);   // before the reporter connects
             chkRADAEReporter_CheckedChanged(this, e);
             chkRADAEReporting_CheckedChanged(this, e);
             // RX2 RADE rehydrate -- equivalents of the RX1 lines above so the
@@ -22397,12 +22398,12 @@ namespace Thetis
             console.MuteWillMuteVAC2 = chkVAC2WillMute.Checked;
         }
 
-        // [v2.10.3.16] FreeDV RADEV1 enable/disable. Toggling this routes Thetis
+        // [v2.10.3.16] FreeDV RADE enable/disable. Toggling this routes Thetis
         // RX audio (post-WDSP demod) into the RADE decoder before it reaches the
-        // speakers, and routes the mic audio (post-WDSP TX-side enhancements:
-        // TXEQ, Compander, CFC, Phase Rotator, Leveler -- all remain under user
-        // control) into the RADE encoder before WDSP forms the SSB IQ. Mode and
-        // filter selections are NOT changed automatically.
+        // speakers, and routes the mic audio into the RADE encoder before the WDSP
+        // TX chain.  TXEQ, Compander, CFC, Phase Rotator and Leveler therefore act
+        // on the modem signal, not on the voice, and have to stay off; Thetis turns
+        // them off when it enters DIGU/DIGL.
         private void chkRADAE_CheckedChanged(object sender, EventArgs e)
         {
             int active = chkRADAE.Checked ? 1 : 0;
@@ -22436,14 +22437,9 @@ namespace Thetis
             catch { }
 
             // [v2.10.3.16] When RADE is being enabled, force-disable VAC1
-            // and snap the operating mode by frequency:
-            //   5.0 - 5.5 MHz (60 m) -> DIGU  (regulatory upper-sideband
-            //                                   convention on 60 m even
-            //                                   though it sits below the
-            //                                   normal 10 MHz LSB/USB
-            //                                   crossover)
-            //   <12 MHz                -> DIGL
-            //   >=12 MHz               -> DIGU
+            // and set the operating mode for the RADE version and frequency
+            // (RadeConventions.ModeFor): V2 is DIGU on every band, V1 is DIGL
+            // below 10 MHz except on 60 m.
             // Done after the RX/TX flags so the mode change does not
             // race the audio thread's RADAE state read.
             //
@@ -22473,16 +22469,7 @@ namespace Thetis
                 // already initialises it to 1.0f.
                 try { cmaster.SetRadaeRxScale(0, 1.0); } catch { }
 
-                try
-                {
-                    double f = console.VFOAFreq;
-                    DSPMode want;
-                    if (f >= 5.0 && f < 5.5)   want = DSPMode.DIGU;
-                    else if (f < 10.0)         want = DSPMode.DIGL;
-                    else                       want = DSPMode.DIGU;
-                    if (console.RX1DSPMode != want) console.RX1DSPMode = want;
-                }
-                catch { }
+                ApplyRadeDspMode(0);
 
                 // RADE needs clean audio: force NR/NB2/ANF off (UI first, then WDSP).
                 try { if (console != null) console.ForceRadaeRxCleanAudio(1); } catch { }
@@ -22554,6 +22541,28 @@ namespace Thetis
             }
         }
 
+        // DIGU / DIGL for the selected RADE version on the current frequency.
+        // Applied when RADE is enabled and when the version changes; the dial is
+        // not moved, and the operator can still choose the other sideband later.
+        private void ApplyRadeDspMode(int rx)
+        {
+            try
+            {
+                if (console == null) return;
+                if (rx == 0)
+                {
+                    DSPMode want = FreeDVReporter.RadeConventions.ModeFor(console.VFOAFreq, RADAEVersionRX1 == 1);
+                    if (console.RX1DSPMode != want) console.RX1DSPMode = want;
+                }
+                else if (console.RX2Enabled)
+                {
+                    DSPMode want = FreeDVReporter.RadeConventions.ModeFor(console.VFOBFreq, RADAEVersionRX2 == 1);
+                    if (console.RX2DSPMode != want) console.RX2DSPMode = want;
+                }
+            }
+            catch { }
+        }
+
         // RX1/RX2 RADE Version combos -- push the per-RX V1/V2 selection to the
         // C side (live-recycles only that RX's modem handle) and mirror to the
         // console-face combo.  Guarded by `initializing` like the other RADE
@@ -22562,7 +22571,15 @@ namespace Thetis
         {
             int v2 = (cmbRX1RADEVersion != null && cmbRX1RADEVersion.SelectedIndex == 1) ? 1 : 0;
             if (initializing) return;
-            try { cmaster.SetRadaeProtocolV2(0, v2); } catch { }
+            bool changed = false;
+            try
+            {
+                changed = cmaster.GetRadaeProtocolV2(0) != v2;
+                cmaster.SetRadaeProtocolV2(0, v2);
+            }
+            catch { }
+            // At startup the mode was already set by chkRADAE_CheckedChanged.
+            if (changed && !_forcingAllEvents && chkRADAE.Checked) ApplyRadeDspMode(0);
             try
             {
                 if (console != null && console.cmbRadeVersionRX1Mirror != null &&
@@ -22579,7 +22596,14 @@ namespace Thetis
         {
             int v2 = (cmbRX2RADEVersion != null && cmbRX2RADEVersion.SelectedIndex == 1) ? 1 : 0;
             if (initializing) return;
-            try { cmaster.SetRadaeProtocolV2(1, v2); } catch { }
+            bool changed = false;
+            try
+            {
+                changed = cmaster.GetRadaeProtocolV2(1) != v2;
+                cmaster.SetRadaeProtocolV2(1, v2);
+            }
+            catch { }
+            if (changed && !_forcingAllEvents && chkRADAERX2.Checked) ApplyRadeDspMode(1);
             try
             {
                 if (console != null && console.cmbRadeVersionRX2Mirror != null &&
@@ -22590,6 +22614,16 @@ namespace Thetis
             // Report the new RX2 protocol to qso.freedv.org immediately (and
             // show it locally when reporting/VIS is on).
             try { Thetis.FreeDVReporter.FreeDVReporterManager.NotifyProtocolChanged(1); } catch { }
+        }
+
+        // "Save features" -- writes the features entering the encoder and leaving
+        // the RX1 decoder to the application data folder, for comparison with the
+        // reference loss.py.  Developer test aid: the checkbox is hidden and off.
+        private void chkRadaeSaveFeatures_CheckedChanged(object sender, EventArgs e)
+        {
+            if (initializing) return;
+            try { cmaster.SetRadaeFeatureLog(chkRadaeSaveFeatures.Checked ? console.AppDataPath.TrimEnd('\\') : null); }
+            catch { }
         }
 
         // [v2.10.3.16] RADE Loopback Test enable/disable.
@@ -22875,6 +22909,13 @@ namespace Thetis
             if (console != null) console.RadeReporterTimesUtc = chkRADAEReporterUTC.Checked;
         }
 
+        // "TLS" -- secure connection to the reporter server (default on).
+        private void chkRadaeReporterTls_CheckedChanged(object sender, EventArgs e)
+        {
+            if (initializing) return;
+            Thetis.FreeDVReporter.FreeDVReporterManager.SetUseTls(chkRadaeReporterTls.Checked);
+        }
+
         // [v2.10.3.16] RADE Reporter (qso.freedv.org).  Connects to the
         // FreeDV Reporter Socket.IO service, sends station identity +
         // freq/TX/RX/SNR updates, and shows the live station list in a
@@ -22893,6 +22934,8 @@ namespace Thetis
             // "UTC" time selection only matters while the reporter is on.
             if (chkRADAEReporterUTC != null)
                 chkRADAEReporterUTC.Enabled = chkRADAEReporter.Checked;
+            if (chkRadaeReporterTls != null)
+                chkRadaeReporterTls.Enabled = chkRADAEReporter.Checked;
 
             // Single RX1 reporter drives the console RX1 REPR mirror and both VIS
             // (RX1 + RX2) enabled states.  (The RX2 reporter checkboxes were removed.)
@@ -22959,7 +23002,7 @@ namespace Thetis
                 {
                     string msg = "RADE reporting requires both a callsign and a "
                                + "valid Maidenhead locator before it can be enabled.\n\n"
-                               + (callOk ? "" : "  - Callsign is empty.\n")
+                               + (callOk ? "" : "  - Callsign is empty or not a valid callsign.\n")
                                + (gridOk ? "" : "  - Grid must be 6 characters in the form "
                                               + "AAnnaa  (two upper-case letters, two digits, "
                                               + "two lower-case letters).\n")
@@ -23109,6 +23152,8 @@ namespace Thetis
                  * with the RX1 master, enabled only while the reporter is on. */
                 chkRADAEReporterUTC.Visible = on;
                 chkRADAEReporterUTC.Enabled = on && chkRADAEReporter != null && chkRADAEReporter.Checked;
+                chkRadaeReporterTls.Visible = on;
+                chkRadaeReporterTls.Enabled = chkRADAEReporterUTC.Enabled;
             }
             if (chkRADAEReporting != null)    { chkRADAEReporting.Visible    = on; chkRADAEReporting.Enabled    = on; }
             if (lblRadaeReporterCallsign != null) lblRadaeReporterCallsign.Visible = on;
@@ -23285,25 +23330,13 @@ namespace Thetis
             catch { }
 
             // When RX2 RADE is enabled, force RX2's DSP mode to DIGU/DIGL
-            // based on VFOB frequency -- same rule as the RX1 forcing in
-            // chkRADAE_CheckedChanged.  Skip if RX2 isn't enabled (the
+            // based on the RX2 version and VFOB frequency -- same rule as the
+            // RX1 forcing in chkRADAE_CheckedChanged.  Skip if RX2 isn't enabled (the
             // mode change would have no effect on the inactive receiver).
             if (chkRADAERX2.Checked)
             {
                 try { cmaster.SetRadaeRxScale(1, 1.0); } catch { }
-                try
-                {
-                    if (console != null && console.RX2Enabled)
-                    {
-                        double f = console.VFOBFreq;
-                        DSPMode want;
-                        if      (f >= 5.0 && f < 5.5) want = DSPMode.DIGU;
-                        else if (f < 10.0)            want = DSPMode.DIGL;
-                        else                          want = DSPMode.DIGU;
-                        if (console.RX2DSPMode != want) console.RX2DSPMode = want;
-                    }
-                }
-                catch { }
+                ApplyRadeDspMode(1);
 
                 // RADE needs clean audio: force NR/NB2/ANF off (UI first, then WDSP).
                 try { if (console != null) console.ForceRadaeRxCleanAudio(2); } catch { }
@@ -23466,13 +23499,8 @@ namespace Thetis
 
         private static bool IsValidRadaeCallsign(string s)
         {
-            // Non-empty + at least one alphanumeric char.  We don't try
-            // to enforce a strict callsign pattern; that's the user's
-            // call.  Empty / whitespace-only -> invalid.
-            if (string.IsNullOrEmpty(s)) return false;
-            for (int i = 0; i < s.Length; i++)
-                if (char.IsLetterOrDigit(s[i])) return true;
-            return false;
+            // The format the reporter server accepts; anything else is refused there.
+            return FreeDVReporter.RadeConventions.IsCallsign(s);
         }
 
         private static bool IsValidRadaeGrid(string s)
@@ -23559,6 +23587,13 @@ namespace Thetis
             // Safe during init -- pure C# string assignment, no native call; the push to
             // the encoder happens at begin-over once RADE is initialised.
             if (console != null) console.RadaeEooCallsign = txtRadaeReporterCallsign.Text;
+
+            // Red while the text is not a callsign the reporter accepts; until it
+            // is one, the reporter only views.
+            txtRadaeReporterCallsign.ForeColor =
+                txtRadaeReporterCallsign.TextLength == 0 ||
+                FreeDVReporter.RadeConventions.IsCallsign(txtRadaeReporterCallsign.Text)
+                    ? System.Drawing.SystemColors.WindowText : System.Drawing.Color.Red;
 
             if (initializing) return;
             Thetis.FreeDVReporter.FreeDVReporterManager.ApplyIdentity(

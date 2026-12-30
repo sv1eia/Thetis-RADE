@@ -5031,6 +5031,7 @@ namespace Thetis
             int    rxLev_dB   = -120;
             bool   rxClip     = false;
             string callsign   = "";
+            int    mistune    = 0;
             int    txLev_dB   = -120;
             bool   txClip     = false;
             try
@@ -5041,7 +5042,8 @@ namespace Thetis
                     sync_on  = cmaster.GetRadaeSync(rxIdx) != 0;
                     rxLev_dB = cmaster.GetRadaeRxLevelDb(rxIdx);
                     rxClip   = cmaster.GetRadaeClip(rxIdx) != 0;
-                    var sb = new System.Text.StringBuilder(16);
+                    if (!sync_on) mistune = cmaster.GetRadaeMistune(rxIdx);
+                    var sb = new System.Text.StringBuilder(cmaster.RADAE_CALLSIGN_BUFFER);
                     try { cmaster.GetRadaeRemoteCallsign(rxIdx, sb, sb.Capacity); } catch { }
                     callsign = sb.ToString();
                 }
@@ -5077,6 +5079,16 @@ namespace Thetis
                 labels[0] = "SNR  :"; values[0] = FormatSnr(snr_dB);            cells[0] = SnrCells(snr_dB, sync_on);
                 labels[1] = "Sync :"; values[1] = PadRade(sync_on ? "Yes" : "No");
                 cells[1] = sync_on ? AllCells(1) : AllCells(0);
+                /* V2 only syncs within ~31 Hz.  When a signal is seen further off,
+                 * show which way to turn the dial: a signal too high in audio
+                 * frequency needs the dial up on USB, down on LSB. */
+                if (mistune != 0)
+                {
+                    DSPMode dspMode = (rx == 1) ? rx1_dsp_mode : rx2_dsp_mode;
+                    bool lower = dspMode == DSPMode.LSB || dspMode == DSPMode.DIGL;
+                    values[1] = PadRade((mistune > 0) != lower ? "Tune UP" : "Tune DOWN");
+                    cells[1] = AllCells(2);
+                }
                 /* EMA-smooth the dBFS for BOTH the bar fill and the
                  * displayed digits.  Without this the value jitters at
                  * frame rate; smoothing both keeps the readout in sync
@@ -5089,7 +5101,7 @@ namespace Thetis
                 labels[2] = "Level:"; values[2] = FormatLevel(rxLevDisp);        cells[2] = LevelBarCells(rxLevDisp);
                 labels[3] = "Clip :"; values[3] = PadRade(rxClip ? "Yes" : "No");
                 cells[3] = rxClip ? AllCells(2) : AllCells(0);
-                labels[4] = "Call :"; values[4] = PadRade(callsign ?? "");
+                labels[4] = "Call :"; values[4] = (callsign ?? "").PadLeft(VAL_CHARS);
                 cells[4] = AllCells(0);
             }
             else
@@ -5106,6 +5118,8 @@ namespace Thetis
             for (int row = 0; row < rowCount; row++)
             {
                 float y = yTop + lineH * row;
+                // A long callsign (prefix / suffix) extends to the left.
+                float extraW = Math.Max(0, values[row].Length - VAL_CHARS) * charW;
 
                 // Backgrounds (9 cells)
                 int[] c = cells[row];
@@ -5123,18 +5137,18 @@ namespace Thetis
                 _d2dRenderTarget.DrawText(
                     labels[row],
                     fontDX2d_callout,
-                    new RectangleF(xLabelLeft, y, labelW, lineH),
+                    new RectangleF(xLabelLeft - extraW, y, labelW, lineH),
                     m_bDX2_Yellow,
                     DrawTextOptions.None);
 
                 // Value (already padded to 9 chars; draw right-aligned in the value rect
                 // via a TextLayout to lock the right edge regardless of glyph widths).
                 using (var layout = new SharpDX.DirectWrite.TextLayout(
-                    fontFactory, values[row], fontDX2d_callout, valueW, lineH))
+                    fontFactory, values[row], fontDX2d_callout, valueW + extraW, lineH))
                 {
                     layout.TextAlignment = SharpDX.DirectWrite.TextAlignment.Trailing;
                     _d2dRenderTarget.DrawTextLayout(
-                        new SharpDX.Vector2(xValueLeft, y),
+                        new SharpDX.Vector2(xValueLeft - extraW, y),
                         layout,
                         m_bDX2_Yellow,
                         DrawTextOptions.None);

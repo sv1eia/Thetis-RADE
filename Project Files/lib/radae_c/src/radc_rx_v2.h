@@ -45,12 +45,17 @@ typedef struct {
     /* Config (mirrors rx2.py args). */
     int   agc, fix_delta_hat, hangover, mute, limit_pitch, reset_output_on_resync;
     int   timing_adj_enable, verbose;
+    int   timing_pi;               /* 1 (default): PI timing loop, 0: one-pole IIR */
+    int   wrong_k_en;              /* 1 (default): wrong-carrier veto, in-sync check, mistune */
     int   time_offset, correct_time_offset;
     float agc_target;
+    float agc_power;               /* smoothed input power for the AGC */
+    float gain;                    /* AGC gain applied to the current block */
 
     /* State machine. */
     int   state, count, count1, n_acq, s, i, timing_adj;
     float freq_offset, delta_hat, freq_offset_g;
+    float delta_rate;              /* PI timing loop: estimated drift, samples/symbol */
     int   delta_hat_g, new_sig_delta_hat, new_sig_f_hat;
     float frame_sync_even, frame_sync_odd;
 
@@ -72,6 +77,23 @@ typedef struct {
     int   eoo_detected;     /* set on the call that detects EOO (cleared each call) */
     float data_symbol;      /* last received BPSK aux data symbol (soft decision, +/-1 range) */
 
+    /* Wrong-carrier detector. The CP autocorrelation frequency estimate only
+       covers +/-Fs/(2M) (+/-31.25 Hz); a larger offset aliases by one carrier
+       (62.5 Hz) and the receiver would sync and decode garbled speech. */
+    float   fc;             /* centre of the carriers (Hz) */
+    float   rho;            /* frame-to-frame correlation over the last WK_N symbols */
+    float   rho_sync;       /* smoothed rho while in sync */
+    int     wrong_k;        /* rho says the carriers are misaligned */
+    int     n_veto;         /* acquisitions vetoed */
+    int     n_wk_drop;      /* syncs dropped by the in-sync check */
+    int     n_nonfinite;    /* input blocks discarded as non-finite (NaN/Inf) */
+    radc_cf dir_Q;          /* mistune direction evidence */
+    int     dir_n;
+    int     dir_last;       /* symbol of the last veto or in-sync drop */
+    float   dir_slope;
+    int     mistune;        /* +1 signal too high in frequency, -1 too low, 0 none */
+    radc_cf wk_buf[RADC_V2_WK_BUF_SIZE];
+
     int   nin;
 } rade_rx_v2_state;
 
@@ -91,5 +113,15 @@ float rade_rx_v2_snrdB(const rade_rx_v2_state *rx);
 /* Last received BPSK aux data symbol (soft decision), valid after
    rade_rx_v2_process() returns > 0. */
 float rade_rx_v2_get_data_symbol(const rade_rx_v2_state *rx);
+
+/* Tx/Rx sample clock offset (ppm) from the PI timing loop, positive when the Rx
+   clock is faster. Settles ~30 s after acquisition, held after loss of sync,
+   reset on the next acquisition. 0 when the IIR loop is selected. */
+float rade_rx_v2_clock_offset_ppm(const rade_rx_v2_state *rx);
+
+/* Tuning indicator: +1 the received signal is too high in audio frequency, -1
+   too low, 0 no indication. Only non-zero while acquisition is being prevented
+   because the offset is outside the +/-31.25 Hz capture range. */
+int   rade_rx_v2_mistune(const rade_rx_v2_state *rx);
 
 #endif /* RADC_RX_V2_H */

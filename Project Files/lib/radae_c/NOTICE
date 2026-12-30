@@ -92,7 +92,20 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 -----------------------------------------------------------------------------
-3. Opus DNN neural-network kernels and weight-export tooling
+3. RADE model weights  (src/rade_enc_data.c, rade_dec_data.c, rade_enc_v2_data.c,
+   rade_dec_v2_data.c, rade_sync_data.c and the matching headers)
+
+   License: BSD 2-Clause
+   Source:  generated from models trained with https://github.com/drowe67/radae
+-----------------------------------------------------------------------------
+
+Copyright (C) 2024-2025 David Rowe
+
+The license text is the BSD 2-Clause text in LICENSE.
+
+
+-----------------------------------------------------------------------------
+4. Opus DNN neural-network kernels and weight-export tooling
    (compute_generic_* primitives reused for the encoder/decoder graphs;
    the offline .pth -> C weight exporter under tools/)
 

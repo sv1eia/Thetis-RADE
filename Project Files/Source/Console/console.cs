@@ -30461,8 +30461,8 @@ namespace Thetis
         // RADE-bypass TX profile swap: captured at the MOX 0->1 edge in
         // chkMOX_CheckedChanged2 when the over is going out as plain voice
         // on VFO B + RX2 while chkRADAE is on, so the matching 1->0 edge
-        // knows to restore RX1's RADE-forced mode.  See the report in the
-        // cpu-branch conversation history for the rationale.
+        // knows to restore RX1's RADE-forced mode.  The swap makes the TX
+        // chain load the voice profile of RX2's mode for that over.
         private DSPMode _radae_saved_rx1_mode      = DSPMode.FIRST;
         private bool    _radae_bypass_mode_swapped = false;
         private PreampMode temp_mode = PreampMode.HPSDR_OFF; // HPSDR preamp mode
@@ -30549,7 +30549,7 @@ namespace Thetis
             // chkRADAE forced to DIGU/DIGL.  Swap RX1 to RX2's current mode
             // here so SetRX1Mode reloads the matching voice profile from the
             // database before the TX engine comes up; the tail of this
-            // handler restores RX1 using the same freq-driven DIGU/DIGL rule
+            // handler restores RX1 using the same version/freq DIGU/DIGL rule
             // chkRADAE_CheckedChanged uses.  The RX1DSPMode guard at this
             // file's line ~17854 already permits the change in this VFO/RX2
             // state (RX1 is not the actively keyed receiver here).
@@ -30938,10 +30938,8 @@ namespace Thetis
                     DSPMode want;
                     if (RadaeEnabled)
                     {
-                        double f = VFOAFreq;
-                        if      (f >= 5.0 && f < 5.5) want = DSPMode.DIGU;
-                        else if (f < 12.0)            want = DSPMode.DIGL;
-                        else                          want = DSPMode.DIGU;
+                        want = FreeDVReporter.RadeConventions.ModeFor(
+                            VFOAFreq, cmaster.GetRadaeProtocolV2(0) == 1);
                     }
                     else
                     {

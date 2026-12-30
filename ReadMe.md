@@ -7,15 +7,25 @@ See LICENSE and LICENSE-DUAL-LICENSING for licensing details.
 This is a fork of [ramdor/Thetis](https://github.com/ramdor/Thetis), maintained by Christos Nikolaou (SV1EIA).
 
 Forked from upstream `v2.10.3.15-g2e` (commit `3759d096`) of the ramdor/Thetis.
-Adds RADE V1 (Radio AutoEncoder) digital-voice integration and a native FreeDV
+Adds RADE V1 and V2 (Radio AutoEncoder) digital-voice integration and a native FreeDV
 Reporter client to the existing Thetis SDR application.
 
 ## What this fork adds on top of upstream Thetis v2.10.3.15-g2e
 
-- RADE V1 digital-voice integration — full TX/RX pipeline using the
+- RADE V1 and V2 digital-voice integration — full TX/RX pipeline using the
   RADE modem (radae_c), the LPCNet feature extractor and FARGAN
   vocoder (Opus DNN), r8brain rate-conversion on the encoder I/O, and
-  FreeDV-GUI's `rade_text` LDPC-encoded EOO callsign codec.
+  FreeDV's `rade_text` LDPC callsign codecs (V1: in the end-of-over
+  frame; V2: streamed during the over).
+- Per-receiver choice of RADE version.  V2 is the version used by
+  FreeDV 3.0; V1 is the version used by FreeDV 2.x.  The two cannot
+  decode each other.
+- Sideband convention: V2 uses the upper sideband (DIGU) on all bands.
+  V1 uses DIGL below 10 MHz (except 60 m) and DIGU from 10 MHz up.
+  Thetis sets the mode when RADE is enabled or the version is changed;
+  it does not move the dial.
+- Tuning indicator for V2: the RADE overlay shows "Tune UP" or
+  "Tune DOWN" when a V2 signal is too far off frequency to decode.
 - Native FreeDV Reporter client — Socket.IO v4 client talking to
   `qso.freedv.org` with a sortable / filterable station-list dialog;
 - RADE meters — Sync, SNR, RX level (dBFS), Clip, EOO Decodes (text
@@ -26,12 +36,26 @@ Reporter client to the existing Thetis SDR application.
 - Hermes Lite 2 hardware support
 
 
+### Calling frequencies
+
+The RADE V2 calling frequencies below 10 MHz are 3 kHz lower than the V1 ones,
+because the dial is now read on the upper sideband (MHz):
+
+| Band | V1, DIGL | V2, DIGU |
+|---|---|---|
+| 160 m | 1.870 | 1.867 |
+| 80 m | 3.625, 3.643, 3.693, 3.697, 3.803 | 3.622, 3.640, 3.690, 3.694, 3.800 |
+| 40 m | 7.177, 7.197 | 7.174, 7.194 |
+
+60 m (5.4035, 5.3685) and the bands from 20 m up are the same for both versions,
+on DIGU: 14.236, 14.240, 18.118, 21.313, 24.933, 28.330, 28.720.
+
 ## Additional Libraries
 
-radae_c/ RADE V1 pure-C port, ported with reference/inspiration of [peterbmarks/radae_nopy](https://github.com/peterbmarks/radae_nopy)
+radae_c/ RADE V1 and V2 pure-C port, ported with reference/inspiration of [peterbmarks/radae_nopy](https://github.com/peterbmarks/radae_nopy)
 opus_dnn/ [xiph/opus](https://gitlab.xiph.org/xiph/opus)
 r8brain/ [avaneev/r8brain-free-src](https://github.com/avaneev/r8brain-free-src)
-rade_text/ [drowe67/freedv-gui](https://github.com/drowe67/freedv-gui)
+rade_text/ [drowe67/freedv-gui](https://github.com/drowe67/freedv-gui) (V1), [freedv/freedv-backend](https://github.com/freedv/freedv-backend) (V2)
 codec2/ [drowe67/codec2](https://github.com/drowe67/codec2)
 
 

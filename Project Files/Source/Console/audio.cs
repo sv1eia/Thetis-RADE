@@ -358,10 +358,10 @@ namespace Thetis
         // Per-over capture: true if this over should drive the RADE encoder.
         // Decided once at the MOX 0 -> 1 edge from RadaeEnabled + RX2Enabled +
         // VFOBTX, then read again at the matching 1 -> 0 edge so the EOO
-        // notify and the C-side state push stay symmetric.  See the report
-        // in the conversation history (cpu-branch notes) for the predicate
-        // derivation.  Plain bool -- only the audio-thread MOX setter writes
-        // it, and reads on the same thread are atomic for word-sized types.
+        // notify and the C-side state push stay symmetric.  The predicate is
+        // explained at the 0 -> 1 edge in the MOX setter below.  Plain bool --
+        // only the audio-thread MOX setter writes it, and reads on the same
+        // thread are atomic for word-sized types.
         private static bool radae_active_this_over = false;
         // One-shot: set by the PTTRADE arbiter when it has already emitted the
         // EOO while the radio was held keyed, so the real MOX 1->0 edge here

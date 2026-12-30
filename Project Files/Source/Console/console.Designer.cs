@@ -6895,7 +6895,7 @@ namespace Thetis
             this.cmbRadeVersionRX1.Name = "cmbRadeVersionRX1";
             this.cmbRadeVersionRX1.Size = new System.Drawing.Size(55, 21);
             this.cmbRadeVersionRX1.TabIndex = 199;
-            this.cmbRadeVersionRX1.Text = "V1";
+            this.cmbRadeVersionRX1.Text = "V2";
             this.toolTip1.SetToolTip(this.cmbRadeVersionRX1, "Select the RADE version");
             this.cmbRadeVersionRX1.SelectedIndexChanged += new System.EventHandler(this.cmbRadeVersionRX1_SelectedIndexChanged);
             //
@@ -6957,7 +6957,7 @@ namespace Thetis
             this.cmbRadeVersionRX2.Name = "cmbRadeVersionRX2";
             this.cmbRadeVersionRX2.Size = new System.Drawing.Size(48, 21);
             this.cmbRadeVersionRX2.TabIndex = 211;
-            this.cmbRadeVersionRX2.Text = "V1";
+            this.cmbRadeVersionRX2.Text = "V2";
             this.toolTip1.SetToolTip(this.cmbRadeVersionRX2, "Select the RADE version");
             this.cmbRadeVersionRX2.SelectedIndexChanged += new System.EventHandler(this.cmbRadeVersionRX2_SelectedIndexChanged);
             //

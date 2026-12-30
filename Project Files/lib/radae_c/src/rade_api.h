@@ -79,12 +79,18 @@ extern "C" {
 #define RADE_MODEM_SAMPLE_RATE 8000           // modem waveform sample rate
 #define RADE_SPEECH_SAMPLE_RATE 16000         // speech sample rate
 
+// Scaling constant for int16 <-> float conversion: a nominal amplitude of 1.0 maps
+// to 16384, leaving 6 dB of headroom.  Tx: int16 = Re{rade_tx() output} * scale.
+// Rx: float = int16 / scale for complex IQ, int16 * 2 / scale for real-only input.
+#define RADE_INT16_SCALE 16384.0f
+
 // init rade_open() flags
 #define RADE_USE_C_ENCODER 0x1
 #define RADE_USE_C_DECODER 0x2
 #define RADE_FOFF_TEST     0x4                // test mode used only by developers
 #define RADE_VERBOSE_0     0x8                // reduce verbosity to "quiet"
 #define RADE_PROTOCOL_V2   0x10               // select RADE V2 protocol (absent = V1; user-selectable)
+#define RADE_NO_TX_BPF     0x80               // V2 only: disable the Tx SSB BPF (300-2700 Hz, on by default)
 
 // Must be called BEFORE any other RADE functions as this
 // initializes internal library state.
@@ -155,7 +161,9 @@ RADE_EXPORT int rade_nin(struct rade *r);
 // returns non-zero if features_out[] contains valid output. The number
 // returned is the number of samples written to features_out[].  If the
 // has_eoo_out is set, eoo_out[] contains End of Over soft decision bits
-// from QPSK symbols in ..IQIQI... order
+// from QPSK symbols in ..IQIQI... order (V1 only; pass NULL for V2).
+// has_eoo_out may be NULL if not needed.  V2: a block containing NaN, Inf or
+// absurdly large samples is treated as silence (a short dropout).
 RADE_EXPORT int rade_rx(struct rade *r, float features_out[], int *has_eoo_out, float eoo_out[], RADE_COMP rx_in[]);
 
 // returns non-zero if Rx is currently in sync
@@ -166,6 +174,33 @@ RADE_EXPORT float rade_freq_offset(struct rade *r);
 
 // returns the current SNR estimate (in dB) of the Rx signal ( when rade_sync()!=0 )
 RADE_EXPORT float rade_snrdB_3k_est(struct rade *r);
+
+// V2 only: Tx/Rx sample clock offset (ppm) estimated by the Rx timing loop, positive
+// when the Rx clock is faster than the Tx.  Settles ~30 s after acquisition, held
+// after sync is lost, reset on the next acquisition.  Returns 0 for V1.
+RADE_EXPORT float rade_clock_offset_ppm(struct rade *r);
+
+// V2 only: tuning indicator.  The V2 receiver corrects frequency offsets within
+// +/-31.25 Hz; larger offsets (up to about +/-94 Hz) are detected and the receiver
+// does not sync.  While this is happening, returns +1 if the received signal is too
+// high in audio frequency, -1 if too low, else 0 (no signal, in sync, or not enough
+// evidence yet).  Appears ~1.5 s after the signal and is held ~2 s after the last
+// failed attempt.  Returns 0 for V1.
+RADE_EXPORT int rade_mistune(struct rade *r);
+
+// V2 only: receiver diagnostics, valid after each rade_rx() call.  All 0 for V1.
+struct rade_stats {
+    int   sync;           // 0 = idle, 1 = sync
+    float delta_hat;      // tracked timing offset (samples)
+    float delta_hat_g;    // instantaneous timing offset (samples)
+    float freq_offset;    // smoothed frequency offset (Hz)
+    float gain;           // AGC gain applied to the current symbol
+    float snr_est;        // SNR estimate (dB)
+};
+RADE_EXPORT void rade_get_stats(struct rade *r, struct rade_stats *stats);
+
+// V2 only: enable/disable the input AGC (on by default, +/-20 dB range).
+RADE_EXPORT void rade_rx_set_agc(struct rade *r, int enable);
 
 // test mode: disable unsync after this many seconds (0 = disabled)
 RADE_EXPORT void rade_set_disable_unsync(struct rade *r, float seconds);
